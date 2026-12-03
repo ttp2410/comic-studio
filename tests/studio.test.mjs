@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {selectedPageIndexes,zipStore,rasterPdf} from '../public/exports.js';
-import {splitCells,geometry} from '../public/geometry.js';
+import {splitCells,geometry,pageSize,resizePage} from '../public/geometry.js';
 import {writeFile} from 'node:fs/promises';
 test('page ranges reject bad input and deduplicate in reading order',()=>{
  assert.deepEqual(selectedPageIndexes('3,1-3,5',5),[0,1,2,4]);
@@ -31,4 +31,52 @@ test('Vietnamese decomposed input renders as complete NFC graphemes',()=>{
  const text='Truyện tiếng Việt: Ắ Ề Ỡ ự';
  drawBubble(ctx,{type:'bubble',style:'modern',tail:'none',font:'roboto',fontSize:16,x:0,y:0,w:500,h:160,text:text.normalize('NFD')});
  assert.equal(drawn.join(' '),text);assert.equal(drawn.join(' ').normalize('NFC'),drawn.join(' '));
+});
+
+test('bubble layout reuses measurements during movement and updates after edits', () => {
+  let measurements = 0;
+  const drawn = [];
+  const ctx = new Proxy({
+    measureText: text => { measurements++; return {width: [...text].length * 8}; },
+    fillText: text => drawn.push(text),
+  }, { get: (obj, key) => key in obj ? obj[key] : () => {} });
+  const item = { type: 'bubble', style: 'modern', tail: 'none', font: 'hand',
+    fontSize: 16, x: 0, y: 0, w: 500, h: 160, text: 'Đây là lời thoại.' };
+  drawBubble(ctx, item);
+  const initialMeasurements = measurements;
+  item.x = 30;
+  drawBubble(ctx, item);
+  assert.equal(measurements, initialMeasurements);
+  item.text = 'Câu thoại đã đổi.';
+  drawBubble(ctx, item);
+  assert.equal(drawn.at(-1), item.text);
+  const updatedMeasurements = measurements;
+  item.w = 80;
+  drawBubble(ctx, item);
+  assert.ok(measurements > updatedMeasurements);
+});
+
+test('resizing a page preserves item proportions and keeps legacy dimensions', () => {
+  const page = {
+    layout: 'diagonal',
+    items: [{ type: 'image', panel: 0, x: 120, y: 300, w: 160, h: 80 }],
+  };
+  assert.deepEqual([pageSize(page).width, pageSize(page).height], [900, 1200]);
+  for (const [key, width, height] of [['story', 900, 1600], ['square', 1080, 1080], ['landscape', 1280, 720]]) {
+    const resized = resizePage(page, key);
+    assert.deepEqual([pageSize(resized).width, pageSize(resized).height], [width, height]);
+    assert.equal(resized.items[0].w / resized.items[0].h, 2);
+    assert.ok(geometry(resized).panels.every(panel => panel.points.every(([x, y]) =>
+      x >= 0 && y >= 0 && x <= width && y <= height)));
+    assert.equal(page.items[0].x, 120);
+  }
+});
+
+test('PDF preserves each page aspect ratio in a mixed-size export', async () => {
+  const data = new Uint8Array([255, 216, 255, 217]);
+  const pdf = await rasterPdf([{ width: 900, height: 1600, data },
+    { width: 2160, height: 2160, data }]).text();
+  assert.match(pdf, /\/MediaBox \[0 0 405 720\]/);
+  assert.match(pdf, /\/MediaBox \[0 0 720 720\]/);
+  assert.match(pdf, /q 405 0 0 720 0 0 cm/);
 });

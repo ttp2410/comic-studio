@@ -15,7 +15,16 @@ export function rasterPdf(images) {
   const add=x=>{const b=typeof x==='string'?enc.encode(x):x;parts.push(b);length+=b.length;};
   const obj=(id,body,data)=>{offsets[id]=length;add(`${id} 0 obj\n${body}`);if(data){add('\nstream\n');add(data);add('\nendstream');}add('\nendobj\n');};
   obj(1,'<< /Type /Catalog /Pages 2 0 R >>');obj(2,`<< /Type /Pages /Count ${images.length} /Kids [${images.map((_,i)=>`${3+i*3} 0 R`).join(' ')}] >>`);
-  images.forEach((im,i)=>{const id=3+i*3;obj(id,`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 540 720] /Resources << /XObject << /Img ${id+1} 0 R >> >> /Contents ${id+2} 0 R >>`);obj(id+1,`<< /Type /XObject /Subtype /Image /Width ${im.width} /Height ${im.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${im.data.length} >>`,im.data);const stream=enc.encode('q 540 0 0 720 0 0 cm /Img Do Q');obj(id+2,`<< /Length ${stream.length} >>`,stream);});
+  images.forEach((image, index) => {
+    const id = 3 + index * 3;
+    const unit = 720 / Math.max(image.width, image.height);
+    const width = +(image.width * unit).toFixed(3);
+    const height = +(image.height * unit).toFixed(3);
+    obj(id, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /XObject << /Img ${id+1} 0 R >> >> /Contents ${id+2} 0 R >>`);
+    obj(id+1, `<< /Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${image.data.length} >>`, image.data);
+    const stream = enc.encode(`q ${width} 0 0 ${height} 0 0 cm /Img Do Q`);
+    obj(id+2, `<< /Length ${stream.length} >>`, stream);
+  });
   const start=length;add(`xref\n0 ${offsets.length}\n0000000000 65535 f \n`);for(const offset of offsets.slice(1))add(`${String(offset).padStart(10,'0')} 00000 n \n`);add(`trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF`);return new Blob(parts,{type:'application/pdf'});
 }
 export function download(blob,name) { const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000); }

@@ -88,11 +88,10 @@
             <button id="toggle-properties" type="button" class="button panel-toggle" aria-expanded="true" aria-controls="properties-panel" title="Ẩn hoặc hiện bảng chỉnh sửa"><span data-icon="sidebarRight"></span><span>Chỉnh sửa</span></button>
           </div>
         </div>
-        <div id="workspace-tools"><label class="snap-option"><input id="snap-toggle" type="checkbox" checked> Bắt dính <small>Alt: tạm tắt</small></label></div>
         <div class="stage" id="stage">
           <div class="board" id="board"></div>
         </div>
-        <div class="workspace-foot"><span id="canvas-hint"><span data-icon="cursor"></span><span id="canvas-hint-text">Cuộn ngang để xem trang · Giữ Space + kéo để di chuyển</span></span><div class="zoom"><button id="zoom-out" class="icon-button" type="button" aria-label="Thu nhỏ"><span data-icon="minus"></span></button><span id="zoom-value">—</span><button id="zoom-in" class="icon-button" type="button" aria-label="Phóng to"><span data-icon="plus"></span></button><span class="zoom-divider"></span><button id="zoom-fit" class="icon-button" type="button" title="Vừa vùng nhìn" aria-label="Vừa vùng nhìn"><span data-icon="fit"></span></button></div></div>
+        <div class="workspace-foot"><label class="snap-option" title="Giữ Alt để tạm tắt bắt dính"><input id="snap-toggle" type="checkbox" checked> Bắt dính</label><span id="canvas-hint"><span data-icon="cursor"></span><span id="canvas-hint-text">Cuộn ngang để xem trang · Giữ Space + kéo để di chuyển</span></span><div class="zoom"><button id="zoom-out" class="icon-button" type="button" aria-label="Thu nhỏ"><span data-icon="minus"></span></button><span id="zoom-value">—</span><button id="zoom-in" class="icon-button" type="button" aria-label="Phóng to"><span data-icon="plus"></span></button><span class="zoom-divider"></span><button id="zoom-fit" class="icon-button" type="button" title="Vừa vùng nhìn" aria-label="Vừa vùng nhìn"><span data-icon="fit"></span></button></div></div>
 
       </main>
 
@@ -125,13 +124,22 @@
   </dialog>
   <dialog id="export-dialog" class="dialog">
     <div class="dialog-head"><h2>Xuất truyện</h2><button class="icon-button" type="button" data-close="export-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
-    <div class="export-options"><label>Trang cần xuất<input id="export-pages" placeholder="Tất cả · hoặc 1,3-5"></label><label>Kích thước<select id="export-scale"><option value="1">900 × 1200</option><option value="2">1800 × 2400</option><option value="3">2700 × 3600</option></select></label><label>Định dạng<select id="export-format"><option value="png">PNG từng trang</option><option value="pdf">PDF + PNG</option><option value="cbz">CBZ + PNG</option></select></label></div><p id="export-info"></p><progress id="export-progress" hidden></progress><code id="export-path" hidden></code>
+    <div class="export-options"><label>Trang cần xuất<input id="export-pages" placeholder="Tất cả · hoặc 1,3-5"></label><label>Độ phân giải<select id="export-scale"><option value="1">1× · Kích thước trang</option><option value="2">2×</option><option value="3">3×</option></select></label><label>Định dạng<select id="export-format"><option value="png">PNG từng trang</option><option value="pdf">PDF + PNG</option><option value="cbz">CBZ + PNG</option></select></label></div><p id="export-info"></p><progress id="export-progress" hidden></progress><code id="export-path" hidden></code>
     <button id="export-confirm" type="button" class="button primary"><span data-icon="export"></span>Xuất vào thư mục mới</button>
     <button id="export-copy" type="button" class="button outlined" hidden><span data-icon="copy"></span>Chép đường dẫn</button>
     <button id="export-finder" type="button" class="button outlined" hidden><span data-icon="folder"></span>Mở Finder</button>
   </dialog>
+  <dialog id="page-size-dialog" class="dialog" aria-labelledby="page-size-title">
+    <form id="page-size-form" class="project-form">
+      <div class="dialog-head"><h2 id="page-size-title">Kích thước trang</h2><button type="button" class="icon-button" data-close="page-size-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
+      <label for="page-size">Tỉ lệ</label><select id="page-size"></select>
+      <label for="page-size-scope">Áp dụng cho</label><select id="page-size-scope"><option value="current">Trang này</option><option value="all">Tất cả trang</option></select>
+      <div class="dialog-actions"><button type="button" class="button outlined" data-close="page-size-dialog">Hủy</button><button type="submit" class="button primary">Áp dụng</button></div>
+    </form>
+  </dialog>
   <div id="page-options" class="context-menu" role="menu" aria-label="Thao tác với trang" hidden>
     <div class="menu-heading" id="page-menu-title">Trang truyện</div>
+    <button id="page-size-button" type="button" role="menuitem"><span data-icon="fit"></span>Kích thước trang…</button>
     <button id="copy-page" type="button" role="menuitem"><span data-icon="copy"></span>Nhân bản trang</button>
     <button id="page-up" type="button" role="menuitem"><span data-icon="up"></span>Đưa lên trước</button>
     <button id="page-down" type="button" role="menuitem"><span data-icon="down"></span>Đưa ra sau</button>

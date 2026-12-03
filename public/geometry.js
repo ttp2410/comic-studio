@@ -1,5 +1,13 @@
 export const WIDTH = 900;
 export const HEIGHT = 1200;
+export const pageSizes = {
+  classic: { label: '3:4 · Trang truyện', width: WIDTH, height: HEIGHT },
+  story: { label: '9:16 · Dọc', width: 900, height: 1600 },
+  square: { label: '1:1 · Vuông', width: 1080, height: 1080 },
+  landscape: { label: '16:9 · Ngang', width: 1280, height: 720 },
+  wide: { label: '4:3 · Ngang', width: 1200, height: 900 },
+};
+export const pageSize = page => Object.hasOwn(pageSizes, page?.size) ? pageSizes[page.size] : pageSizes.classic;
 export const DEFAULT_SPACING = 24;
 export const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
@@ -63,8 +71,9 @@ export function dividerValues(page, spec) {
 // half the spacing preserves its width even when the divider is diagonal.
 function edge(axis, value, definition, page, spacing) {
   const spec = definition.specs.get(dividerKey(axis, value));
-  const width = WIDTH - 2 * spacing;
-  const height = HEIGHT - 2 * spacing;
+  const size = pageSize(page);
+  const width = size.width - 2 * spacing;
+  const height = size.height - 2 * spacing;
   const extent = axis === 'x' ? width : height;
   const cross = axis === 'x' ? height : width;
   const [from, to] = spec ? dividerValues(page, spec) : [value, value];
@@ -119,7 +128,8 @@ export function geometry(page) {
   const layout = definitionOf(page);
   const spacing = spacingOf(page);
   const previous = cache.get(page);
-  if (previous?.layout === layout && previous.spacing === spacing && previous.offsets === page.dividers) return previous;
+  const size = pageSize(page);
+  if (previous?.size === size && previous?.layout === layout && previous.spacing === spacing && previous.offsets === page.dividers) return previous;
   const get = (axis, value) => edge(axis, value, layout, page, spacing);
   const inset = line => line.internal ? spacing / 2 : 0;
   const panels = layout.cells.map(([l, t, r, b]) => {
@@ -137,19 +147,47 @@ export function geometry(page) {
     const end = intersect(divider, get(opposite, spec.end));
     return { ...spec, startPoint: start, endPoint: end, midpoint: start.map((v, i) => (v + end[i]) / 2) };
   });
-  const result = { panels, guides, layout, spacing, offsets: page.dividers };
+  const result = { panels, guides, layout, spacing, size, offsets: page.dividers };
   cache.set(page, result);
   return result;
 }
 
-function valid({ panels }) {
+function valid({ panels, size }) {
   return panels.every(({ points }) => points.every(([x, y], i) => {
     const [nx, ny] = points[(i + 1) % 4];
     const [ax, ay] = points[(i + 2) % 4];
-    return x >= 0 && y >= 0 && x <= WIDTH && y <= HEIGHT
+    return x >= 0 && y >= 0 && x <= size.width && y <= size.height
       && Math.hypot(nx - x, ny - y) >= 42
       && (nx - x) * (ay - ny) - (ny - y) * (ax - nx) > 1400;
   }));
+}
+
+export function resizePage(page, sizeKey) {
+  if (!Object.hasOwn(pageSizes, sizeKey)) return null;
+  const from = geometry(page);
+  if (from.size === pageSizes[sizeKey]) return page;
+  const result = { ...page, size: sizeKey };
+  let to = geometry(result);
+  if (!valid(to)) {
+    result.spacing = adjustedSpacing(result, 0);
+    to = geometry(result);
+    if (!valid(to)) return null;
+  }
+  const bounds = size => ({ x: 0, y: 0, w: size.width, h: size.height });
+  result.items = page.items.map(item => {
+    const source = (!item.free && from.panels[item.panel]) || bounds(from.size);
+    const target = (!item.free && to.panels[item.panel]) || bounds(to.size);
+    const scaleX = target.w / source.w, scaleY = target.h / source.h;
+    const scale = item.background && !item.free ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
+    const w = item.w * scale, h = item.h * scale;
+    const x = target.x + (item.x + item.w / 2 - source.x) * scaleX - w / 2;
+    const y = target.y + (item.y + item.h / 2 - source.y) * scaleY - h / 2;
+    return {
+      ...item, x, y, w, h,
+      ...(item.type === 'bubble' ? { fontSize: Math.max(8, (item.fontSize || 32) * scale) } : {}),
+    };
+  });
+  return result;
 }
 
 export function adjustedDivider(page, spec, baseline, requested) {

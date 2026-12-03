@@ -2,7 +2,7 @@ import { installStudio } from './studio.js';
 import {zipStore,rasterPdf,selectedPageIndexes} from './exports.js';
 import { icon } from './icons.js';
 import { fonts, drawPage, drawBubble, includesPoint, localPoint, bubbleStyles } from './drawing.js';
-import { WIDTH, HEIGHT, layouts, clamp, geometry, panelPath, spacingOf, dividerValues, adjustedDivider, adjustedSpacing, frameBorder, splitCells } from './geometry.js';
+import { WIDTH, HEIGHT, layouts, clamp, geometry, panelPath, spacingOf, dividerValues, adjustedDivider, adjustedSpacing, frameBorder, splitCells, pageSize, pageSizes, resizePage } from './geometry.js';
 
 const $ = (id) => document.getElementById(id);
 let pro;
@@ -295,7 +295,12 @@ function paintSheet(id) {
   const sheet = $('board').querySelector(`[data-sheet="${id}"] canvas`);
   const model = project?.pages.find(entry => entry.id === id);
   if (!sheet || !model) return;
-  if (sheet.width !== 450) { sheet.width = 450; sheet.height = 600; }
+  const { width, height } = pageSize(model);
+  const scaledWidth = Math.round(width / 2), scaledHeight = Math.round(height / 2);
+  if (sheet.width !== scaledWidth || sheet.height !== scaledHeight) {
+    sheet.width = scaledWidth;
+    sheet.height = scaledHeight;
+  }
   drawPage(sheet.getContext('2d'), model, getImage);
 }
 
@@ -313,45 +318,54 @@ function renderPages() {
   $('previous-sheet').disabled = $('page-up').disabled = index === 0;
   $('next-sheet').disabled = $('page-down').disabled = index === project.pages.length - 1;
   $('page-menu-title').textContent = nameOfPage(index);
-  const key = project.pages.map(entry => entry.id+entry.name+entry.status).join(',');
+  const key = project.pages.map(entry => entry.id+entry.name+entry.status+pageSize(entry).label).join(',');
   if (key !== pageListKey) {
     pageObserver.disconnect();
     visiblePages.clear();
     $('board').innerHTML = project.pages.map((entry, position) =>
-      `<article class="page-sheet" data-sheet="${entry.id}"><button type="button" class="sheet-label" data-open-page="${entry.id}">${nameOfPage(position)}${entry.name ? ` · ${escapeHtml(entry.name)}` : ''}${entry.status === 'done' ? ' ✓' : ''}</button><canvas width="1" height="1" tabindex="0" aria-label="${nameOfPage(position)} — bấm để chỉnh sửa"></canvas></article>`).join('');
+      `<article class="page-sheet" data-sheet="${entry.id}" style="--sheet-width:${pageSize(entry).width}px;--sheet-height:${pageSize(entry).height}px"><button type="button" class="sheet-label" data-open-page="${entry.id}" aria-pressed="false">${nameOfPage(position)}${entry.name ? ` · ${escapeHtml(entry.name)}` : ''}${entry.status === 'done' ? ' ✓' : ''}</button><canvas width="1" height="1" tabindex="0" aria-label="${nameOfPage(position)} — bấm để chỉnh sửa"></canvas></article>`).join('');
     $('page-jump').innerHTML = project.pages.map((entry, i) => `<option value="${entry.id}">${nameOfPage(i)} / ${project.pages.length}</option>`).join('');
     for (const sheet of $('board').children) pageObserver.observe(sheet);
     pageListKey = key;
   }
   $('page-jump').value = activePage;
   const previousCanvas = canvas;
-  for (const sheet of $('board').children) {
-    const active = sheet.dataset.sheet === activePage;
-    sheet.classList.toggle('active', active);
-    sheet.querySelector('.sheet-label').setAttribute('aria-pressed', active);
-    const sheetCanvas = sheet.querySelector('canvas');
-    if (active) canvas = sheetCanvas;
-    else if (!visiblePages.has(sheet.dataset.sheet)) sheetCanvas.width = sheetCanvas.height = 1;
-  }
-  if (previousCanvas !== canvas || canvas.width !== WIDTH) {
-    canvas.width = WIDTH;
-    canvas.height = HEIGHT;
+  const activeSheet = $('board').querySelector(`[data-sheet="${activePage}"]`);
+  canvas = activeSheet.querySelector('canvas');
+  if (previousCanvas !== canvas) {
+    if (previousCanvas?.isConnected) {
+      const previousSheet = previousCanvas.closest('.page-sheet');
+      previousSheet.classList.remove('active');
+      previousSheet.querySelector('.sheet-label').setAttribute('aria-pressed', 'false');
+      previousCanvas.removeAttribute('id');
+      if (!visiblePages.has(previousSheet.dataset.sheet)) previousCanvas.width = previousCanvas.height = 1;
+    }
+    activeSheet.classList.add('active');
+    activeSheet.querySelector('.sheet-label').setAttribute('aria-pressed', 'true');
+    const size = pageSize(page());
+    canvas.width = size.width;
+    canvas.height = size.height;
     canvas.id = 'page-canvas';
-    if (previousCanvas && previousCanvas !== canvas) previousCanvas.removeAttribute('id');
     ctx = canvas.getContext('2d');
   }
-  $('board').style.setProperty('--page-width', `${WIDTH * zoom}px`);
-  $('board').style.setProperty('--page-height', `${HEIGHT * zoom}px`);
+  updatePageScale();
   drawThumbnails();
 }
 
 function focusPage(id, scroll = true) {
   if (!project?.pages.some(entry => entry.id === id) || pointer) return;
   if (id !== activePage) {
+    const previousSize = pageSize(page());
     choosePage(id);
     render();
+    if (scroll && autoFit && previousSize !== pageSize(page())) { fitZoom(); return; }
   }
   if (scroll) scrollToPage();
+}
+
+function updatePageScale() {
+  $('board').style.setProperty('--page-zoom', zoom);
+  $('board').style.setProperty('--page-width', `${pageSize(page()).width * zoom}px`);
 }
 
 function scrollToPage() {
@@ -546,7 +560,8 @@ function renderInspector() {
     const border = frameBorder(current, selectedPanel);
     const pageBorder = frameBorder(current, -1);
     const background = current.items.find(item => item.background && item.panel === selectedPanel && !item.free);
-    const pageFields = `<div class="fields">${input('spacing', 'Lề và khe (px)', spacingOf(current), rangeNumber(0, 80, .1))}
+    const size = pageSize(current);
+    const pageFields = `<div class="inspector-actions">${action('pageSize', 'fit', `Kích thước · ${size.width} × ${size.height}`)}</div><div class="fields">${input('spacing', 'Lề và khe (px)', spacingOf(current), rangeNumber(0, 80, .1))}
       ${input('pageRadius', 'Bo trang (px)', current.radius ?? 0, rangeNumber(0, 160))}</div>
       <p class="property-caption">Viền mặc định · Khung chỉnh riêng sẽ giữ kiểu riêng.</p>
       <div class="fields">${input('pageBorderColor', 'Màu viền chung', pageBorder.borderColor, 'type="color"')}${input('pageBorderWidth', 'Độ dày chung (px)', pageBorder.borderWidth, rangeNumber(0,32,.5))}</div>
@@ -797,6 +812,7 @@ function addBubble(index = selectedPanel, style = 'modern', point) {
   if (!page() || !preset) return;
   const { panel, index: target } = panelTarget(index);
   if (!panel) return;
+  const { width: WIDTH, height: HEIGHT } = pageSize(page());
   const w = Math.min(preset.tag ? 300 : style === 'caption' ? 328 : 275, panel.w * .78);
   const h = Math.min(preset.tag ? 72 : style === 'sfx' ? 125 : style === 'caption' ? 105 : 137, panel.h * .58);
   setTool('select');
@@ -861,6 +877,7 @@ function fitImage(mode) {
 function alignItem(direction) {
   const item = selected();
   if (!item || item.locked) return;
+  const { width: WIDTH, height: HEIGHT } = pageSize(page());
   const box = item.free ? {x:0,y:0,w:WIDTH,h:HEIGHT} : frames()[item.panel];
   if (!box) return;
   change(() => {
@@ -877,7 +894,40 @@ function isDialogue(item) {
   return item.type === 'bubble' && ['modern', 'soft', 'oval', 'rounded', 'thought', 'whisper', 'shout'].includes(item.style);
 }
 
+function showPageSize() {
+  if (!page()) return;
+  closePageMenu();
+  $('page-size').innerHTML = Object.entries(pageSizes).map(([key, size]) =>
+    `<option value="${key}">${size.label} (${size.width} × ${size.height})</option>`).join('');
+  $('page-size').value = Object.hasOwn(pageSizes, page().size) ? page().size : 'classic';
+  $('page-size-scope').value = 'current';
+  formMessage($('page-size-form'), '');
+  $('page-size-dialog').showModal();
+}
+
+$('page-size-button').addEventListener('click', showPageSize);
+$('page-size-form').addEventListener('submit', event => {
+  event.preventDefault();
+  if (!page()) return;
+  const all = $('page-size-scope').value === 'all';
+  const sizeKey = $('page-size').value;
+  const next = project.pages.map(entry =>
+    all || entry.id === activePage ? resizePage(entry, sizeKey) : entry);
+  const invalid = next.findIndex(entry => !entry);
+  if (invalid >= 0) {
+    formMessage(event.currentTarget, `Bố cục trang ${invalid + 1} có khung quá nhỏ với tỉ lệ này.`);
+    return;
+  }
+  if (next.some((entry, index) => entry !== project.pages[index])) {
+    change(() => { project.pages = next; });
+    if (autoFit) fitZoom();
+    else scrollToPage();
+  }
+  $('page-size-dialog').close();
+});
+
 const inspectorActions = {
+  pageSize: showPageSize,
   applyDialogueFont: () => {
     const item = selected();
     if (!item || !isDialogue(item)) return;
@@ -1132,6 +1182,7 @@ inspector.addEventListener('focusout', ({ target }) => {
 function position(event) {
   const target = event.target.tagName === 'CANVAS' ? event.target : canvas;
   const rect = target.getBoundingClientRect();
+  const { width: WIDTH, height: HEIGHT } = pageSize(page());
   return { x: (event.clientX - rect.left) * WIDTH / rect.width, y: (event.clientY - rect.top) * HEIGHT / rect.height };
 }
 
@@ -1312,7 +1363,8 @@ stage.addEventListener('pointermove', (event) => {
   if (pointer.mode === 'divider') {
     const { guide, handle, baseline } = pointer;
     const horizontal = guide.axis === 'x';
-    const range = (horizontal ? WIDTH : HEIGHT) - 2 * spacingOf(page());
+    const size = pageSize(page());
+    const range = (horizontal ? size.width : size.height) - 2 * spacingOf(page());
     const delta = (horizontal ? dx : dy) / range;
     const applied = handle === 'move' ? clamp(delta, .06 - Math.min(...baseline), .94 - Math.max(...baseline)) : delta;
     const requested = baseline.map((value, i) => {
@@ -1356,7 +1408,7 @@ stage.addEventListener('pointermove', (event) => {
   } else {
     const index = panelAt(x, y);
     if (index >= 0 && !item.free && !item.background) item.panel = selectedPanel = index;
-    const panel = item.free ? {x:0,y:0,w:WIDTH,h:HEIGHT} : frames()[item.panel];
+    const panel = item.free ? {x:0,y:0,w:pageSize(page()).width,h:pageSize(page()).height} : frames()[item.panel];
     const visibleW = Math.min(40, item.w);
     const visibleH = Math.min(40, item.h);
     item.x = clamp(base.x + dx, panel.x + visibleW - item.w, panel.x + panel.w - visibleW);
@@ -1461,8 +1513,7 @@ function zoomTo(value, fit = false) {
   const anchorX = (stageRect.left + stage.clientWidth / 2 - rect.left) / zoom;
   const anchorY = (stageRect.top + stage.clientHeight / 2 - rect.top) / zoom;
   zoom = clamp(value, .12, 2);
-  $('board').style.setProperty('--page-width', `${WIDTH * zoom}px`);
-  $('board').style.setProperty('--page-height', `${HEIGHT * zoom}px`);
+  updatePageScale();
   $('zoom-value').textContent = `${Math.round(zoom * 100)}%`;
   if (fit) {
     scrollToPage();
@@ -1477,7 +1528,8 @@ function zoomTo(value, fit = false) {
 
 function fitZoom() {
   if (!stage.clientWidth || !stage.clientHeight || !canvas) return;
-  zoomTo(Math.min((stage.clientWidth - 65) / WIDTH, (stage.clientHeight - 85) / HEIGHT, 1), true);
+  const size = pageSize(page());
+  zoomTo(Math.min((stage.clientWidth - 65) / size.width, (stage.clientHeight - 85) / size.height, 1), true);
 }
 
 stage.addEventListener('wheel', event => {
@@ -1498,7 +1550,8 @@ window.addEventListener('resize', () => {
   clearTimeout(viewportResizeTimer);
   viewportResizeTimer = setTimeout(() => {
     if (!autoFit || $('editor').hidden || !canvas) return;
-    const next = Math.min((stage.clientWidth - 65) / WIDTH, (stage.clientHeight - 85) / HEIGHT, 1);
+    const size = pageSize(page());
+    const next = Math.min((stage.clientWidth - 65) / size.width, (stage.clientHeight - 85) / size.height, 1);
     zoomTo(next);
     autoFit = true;
   }, 140);
@@ -1952,9 +2005,27 @@ $('rename-form').addEventListener('submit', (event) => {
   $('projects-dialog').close();
 });
 
+function updateExportInfo() {
+  if (!project || exporting) return;
+  try {
+    const indexes = selectedPageIndexes($('export-pages').value, project.pages.length);
+    const scale = Number($('export-scale').value);
+    const dimensions = new Set(indexes.map(index => {
+      const size = pageSize(project.pages[index]);
+      return `${size.width * scale} × ${size.height * scale}`;
+    }));
+    const summary = dimensions.size === 1 ? `${[...dimensions][0]} px` : 'Mỗi trang giữ kích thước riêng';
+    $('export-info').textContent = `${indexes.length} trang · ${summary}. Mỗi lần xuất sẽ tạo một thư mục mới.`;
+  } catch (error) {
+    $('export-info').textContent = error.message;
+  }
+}
+$('export-pages').addEventListener('input', updateExportInfo);
+$('export-scale').addEventListener('change', updateExportInfo);
+
 function showExport() {
   if (!project || exporting) return;
-  $('export-info').textContent = `${project.pages.length} trang · PNG ${WIDTH} × ${HEIGHT} px. Mỗi lần xuất sẽ tạo một thư mục mới.`;
+  updateExportInfo();
   $('export-confirm').hidden = false;
   $('export-progress').hidden = true;
   $('export-path').hidden = true;
@@ -1994,13 +2065,17 @@ async function exportPages() {
     const { token } = await api(path, { method: 'POST', json: { count } });
     jobPath = `${path}/${token}`;
     const output = document.createElement('canvas');
-    output.width = WIDTH*scale;
-    output.height = HEIGHT*scale;
     const outputCtx = output.getContext('2d');
     progress.max = count;
     progress.value = 0;
     progress.hidden = false;
     for (const [index, entry] of pages.entries()) {
+      const size = pageSize(entry);
+      const width = size.width * scale, height = size.height * scale;
+      if (output.width !== width || output.height !== height) {
+        output.width = width;
+        output.height = height;
+      }
       $('export-info').textContent = `Đang xuất trang ${index + 1} / ${count}…`;
       const ids = new Set(entry.items.filter(item => item.type === 'image' && !item.hidden).map(item => item.asset));
       const originals = new Map();
@@ -2172,7 +2247,8 @@ onCanvas('contextmenu', event => {
   const keyboard = event.clientX === 0 && event.clientY === 0;
   const item = keyboard ? selected() : null;
   const rect = canvas.getBoundingClientRect();
-  const point = keyboard ? {x:item ? item.x + item.w / 2 : WIDTH / 2, y:item ? item.y + item.h / 2 : HEIGHT / 2} : position(event);
+  const size = pageSize(page());
+  const point = keyboard ? {x:item ? item.x + item.w / 2 : size.width / 2, y:item ? item.y + item.h / 2 : size.height / 2} : position(event);
   const index = panelAt(point.x, point.y);
   openContextMenu(keyboard ? rect.left + point.x * zoom : event.clientX,
     keyboard ? rect.top + point.y * zoom : event.clientY, point, item || findItem(point.x, point.y, index), index);
@@ -2345,7 +2421,13 @@ pro=installStudio({
  panel:setPanel,view:chooseView,focus:focusPage,zoom:zoomTo,
  hit:(x,y)=>findItem(x,y,panelAt(x,y)),handle:(x,y)=>onHandle(selected(),x,y)||onRotationHandle(selected(),x,y),panning:()=>space||tool==='hand',
  assets:renderAssets,toast,api,endpoint:projectApi,flush:flushSave,assetUrl,split:splitFrame,
- drawPage:(target,p)=>drawPage(target.getContext('2d'),p,getImage)
+ drawPage: (target, model) => {
+   const size = pageSize(model);
+   const scale = Math.min(135 / size.width, 180 / size.height);
+   target.width = Math.round(size.width * scale);
+   target.height = Math.round(size.height * scale);
+   drawPage(target.getContext('2d'), model, getImage);
+ }
 });
 stage.addEventListener('scroll',()=>pro.paint());
 new ResizeObserver(()=>pro.paint()).observe(stage);

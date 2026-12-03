@@ -1,4 +1,4 @@
-import { WIDTH, HEIGHT, geometry, panelPath, sketchPanelStrokes, clamp, frameBorder } from './geometry.js';
+import { geometry, panelPath, sketchPanelStrokes, clamp, frameBorder } from './geometry.js';
 
 export const fonts = {
   handcaps: {name:'Patrick Hand SC · Comic chữ hoa',css:'"Patrick Hand SC", "Be Vietnam Pro", sans-serif'},
@@ -93,6 +93,50 @@ function thoughtPath(ctx, x, y, w, h) {
   ctx.closePath();
 }
 
+// Text layout depends on lettering and box dimensions, not page position.
+const textLayouts = new WeakMap();
+
+function bubbleTextLayout(ctx, item, textWidth, maxHeight) {
+  const lineHeight = item.lineHeight ?? 1.18;
+  const face = (fonts[item.font] || fonts.hand).css;
+  const desiredSize = item.fontSize || 32;
+  const weight = item.bold ? 700 : 400;
+  const italic = item.italic ? 'italic ' : '';
+  const fontAt = size => `${italic}${weight} ${size}px ${face}`;
+  const key = `${fontAt(desiredSize)}|${lineHeight}|${textWidth}|${maxHeight}|${item.autoFit !== false}`;
+  const cached = textLayouts.get(item);
+  if (cached?.key === key && cached.text === item.text) return cached;
+  const measure = (size) => {
+    ctx.font = fontAt(size);
+    return linesFor(ctx, item.text, textWidth);
+  };
+  let size = desiredSize;
+  let lines = measure(size);
+  if (item.autoFit !== false && lines.length * size * lineHeight > maxHeight) {
+    let low = 8;
+    let high = size;
+    while (high - low > 1) {
+      const next = Math.floor((low + high) / 2);
+      if (measure(next).length * next * lineHeight <= maxHeight) low = next;
+      else high = next;
+    }
+    size = low;
+    lines = measure(size);
+  }
+  const leading = size * lineHeight;
+  const maxLines = Math.max(1, Math.floor(maxHeight / leading));
+  const overflow=lines.length > maxLines;
+  if (overflow) {
+    lines = lines.slice(0, maxLines);
+    let last = lines.at(-1);
+    while (last && ctx.measureText(last + '…').width > textWidth) last = [...graphemes.segment(last)].slice(0,-1).map(p=>p.segment).join('');
+    lines[maxLines - 1] = last + '…';
+  }
+  const result = { key, text: item.text, font: fontAt(size), lines, leading, overflow, size };
+  textLayouts.set(item, result);
+  return result;
+}
+
 export function drawBubble(ctx, item) {
   const { x, y, w, h } = item;
   const style = item.style;
@@ -159,34 +203,8 @@ export function drawBubble(ctx, item) {
 
   const textWidth = Math.max(8,Math.min(w-2*(item.textPadding ?? 0),w * (['oval', 'whisper', 'thought', 'shout'].includes(style) ? .67 : .88)));
   const maxHeight = Math.max(8,Math.min(body-2*(item.textPadding ?? 0),body * (style === 'sfx' ? .94 : .76)));
-  const lineHeight = item.lineHeight ?? 1.18;
-  const face = (fonts[item.font] || fonts.hand).css;
-  const measure = (size) => {
-    ctx.font = `${item.italic ? 'italic ' : ''}${item.bold ? 700 : 400} ${size}px ${face}`;
-    return linesFor(ctx, item.text, textWidth);
-  };
-  let size = item.fontSize || 32;
-  let lines = measure(size);
-  if (item.autoFit !== false && lines.length * size * lineHeight > maxHeight) {
-    let low = 8;
-    let high = size;
-    while (high - low > 1) {
-      const next = Math.floor((low + high) / 2);
-      if (measure(next).length * next * lineHeight <= maxHeight) low = next;
-      else high = next;
-    }
-    size = low;
-    lines = measure(size);
-  }
-  const leading = size * lineHeight;
-  const maxLines = Math.max(1, Math.floor(maxHeight / leading));
-  const overflow=lines.length > maxLines;
-  if (overflow) {
-    lines = lines.slice(0, maxLines);
-    let last = lines.at(-1);
-    while (last && ctx.measureText(last + '…').width > textWidth) last = [...graphemes.segment(last)].slice(0,-1).map(p=>p.segment).join('');
-    lines[maxLines - 1] = last + '…';
-  }
+  const { font, lines, leading, overflow, size } = bubbleTextLayout(ctx, item, textWidth, maxHeight);
+  ctx.font = font;
   const align = item.align || 'center';
   const middle = x + w / 2;
   const textX = middle + textWidth / 2 * (align === 'left' ? -1 : align === 'right' ? 1 : 0);
@@ -248,7 +266,8 @@ function drawItem(ctx, item, getImage) {
 }
 
 export function drawPage(ctx, page, getImage, preview = {}) {
-  const { panels, guides } = geometry(page);
+  const { panels, guides, size } = geometry(page);
+  const { width: WIDTH, height: HEIGHT } = size;
   const itemLists = Array.from(panels, () => []);
   for (const item of page.items) if (!item.free && !item.hidden) itemLists[item.panel]?.push(item);
   const zoom = preview.zoom || 1;
