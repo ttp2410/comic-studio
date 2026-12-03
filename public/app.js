@@ -1,0 +1,2450 @@
+import { installStudio } from './studio.js';
+import {zipStore,rasterPdf,selectedPageIndexes} from './exports.js';
+import { icon } from './icons.js';
+import { fonts, drawPage, drawBubble, includesPoint, localPoint, bubbleStyles } from './drawing.js';
+import { WIDTH, HEIGHT, layouts, clamp, geometry, panelPath, spacingOf, dividerValues, adjustedDivider, adjustedSpacing, frameBorder, splitCells } from './geometry.js';
+
+const $ = (id) => document.getElementById(id);
+let pro;
+let canvas;
+let ctx;
+const stage = $('stage');
+const inspector = $('inspector');
+const theme = getComputedStyle(document.documentElement);
+const swatch = (name) => theme.getPropertyValue(`--${name}`).trim();
+const canvasTheme = {
+  aqua: swatch('aqua'),
+  galaxy: swatch('galaxy'),
+  purple: swatch('purple'),
+  panel: '#fbfdfd',
+  label: '#526b78',
+  labelFont: swatch('ui-font')
+};
+const layoutSwatches = ['preview-aqua', 'preview-cosmic', 'preview-mauve'].map(swatch);
+const images = new Map();
+const maxPages = 200;
+const supported = new Map([['png', 'png'], ['jpg', 'jpeg'], ['jpeg', 'jpeg'], ['webp', 'webp'], ['gif', 'gif'], ['svg', 'svg']]);
+const assetMime = 'application/x-comic-asset';
+const layoutMime = 'application/x-comic-layout';
+const bubbleMime = 'application/x-comic-bubble';
+const formatDate = new Intl.DateTimeFormat('vi-VN', { dateStyle: 'medium', timeStyle:'short' });
+let currentFolder = null;
+let folders = [];
+let libraryProjects = [];
+let currentDivider = null;
+let backgroundTarget = null;
+let pageListKey = '';
+const visiblePages = new Set();
+let backgroundRequest = null;
+let project;
+let activePage;
+let selectedPanel = 0;
+let selection = null;
+let tool = 'select';
+let zoom = 1;
+let autoFit = true;
+let pointer = null;
+let space = false;
+let pendingImport = [];
+let importing = false;
+let exporting = false;
+let switching = false;
+let lastExport = '';
+let toastTimer;
+let saveTimer;
+let saveInFlight;
+let revision = 0;
+let savedRevision = 0;
+let past = [];
+let future = [];
+let drawFrame;
+
+for (const entry of document.querySelectorAll('[data-icon]')) entry.innerHTML = icon(entry.dataset.icon);
+
+const number = (value) => String(value).padStart(2, '0');
+const nameOfPage = (index) => `Trang ${number(index + 1)}`;
+const uid = () => crypto.randomUUID();
+const escapeHtml = (value) => String(value).normalize("NFC").replace(/[&<>"']/g, (char) => (
+  { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]
+));
+const normalize = (value) => value.toLocaleLowerCase('vi').replaceAll('đ', 'd').normalize('NFD').replace(/\p{M}/gu, '');
+const page = () => project?.pages.find((entry) => entry.id === activePage);
+const frames = () => geometry(page()).panels;
+const divider = () => geometry(page()).guides.find(guide => guide.key === currentDivider);
+const selected = () => page()?.items.find((item) => item.id === selection);
+const assetOf = (id) => project?.assets.find((asset) => asset.id === id);
+const projectApi = () => `/api/projects/${project.id}`;
+
+async function api(path, { method = 'GET', json, body, keepalive = false } = {}) {
+  const headers = method === 'GET' ? {} : { 'X-Comic-Studio': '1' };
+  if (json !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    body = JSON.stringify(json);
+  }
+  const response = await fetch(path, { method, headers, body, keepalive });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Không thể hoàn tất thao tác.');
+  return result;
+}
+
+function toast(message) {
+  clearTimeout(toastTimer);
+  $('toast').textContent = message;
+  $('toast').hidden = false;
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 3600);
+}
+
+function timeAgo(value) {
+  const date=new Date(value),seconds=Math.max(0,Math.floor((Date.now()-date.getTime())/1000));
+  if(!Number.isFinite(seconds))return 'chưa rõ thời điểm';
+  if(seconds<10)return 'vừa xong';
+  if(seconds<60)return `${seconds} giây trước`;
+  if(seconds<3600)return `${Math.floor(seconds/60)} phút trước`;
+  if(seconds<86400)return `${Math.floor(seconds/3600)} giờ trước`;
+  if(seconds<604800)return `${Math.floor(seconds/86400)} ngày trước`;
+  return formatDate.format(date);
+}
+function refreshTimes(){
+  const indicator=$('save-status');
+  if(project&&!indicator.dataset.state){indicator.lastElementChild.textContent=`Đã lưu ${timeAgo(project.updatedAt)}`;indicator.title=`Lưu trên máy lúc ${formatDate.format(new Date(project.updatedAt))}`;}
+  for(const node of document.querySelectorAll('[data-saved-at]'))node.textContent=`Lưu ${timeAgo(node.dataset.savedAt)}`;
+}
+function status(message, state = '') {
+  const indicator = $('save-status');
+  indicator.dataset.state = state;
+  indicator.lastElementChild.textContent = message;
+  indicator.title=state==='error'?'Thay đổi chưa được lưu thành công. Bấm Lưu để thử lại.':state==='working'?'Đang ghi thay đổi lên máy.':'';
+  $('save-now').disabled=state==='working';
+  refreshTimes();
+}
+setInterval(refreshTimes,15000);
+
+async function flushSave() {
+  clearTimeout(saveTimer);
+  if (saveInFlight) return saveInFlight;
+  if (!project || savedRevision === revision) return;
+  status('Đang lưu…', 'working');
+  saveInFlight = (async () => {
+    while (savedRevision !== revision) {
+      const sentRevision = revision;
+      const payload = JSON.stringify(project);
+      const saved=await api(projectApi(), { method: 'PUT', body: payload, keepalive: new Blob([payload]).size < 60000 });
+      project.updatedAt=saved.updatedAt;
+      savedRevision = sentRevision;
+      if(savedRevision===revision){try{localStorage.removeItem('comic-draft-'+project.id);}catch{}}
+    }
+  })();
+  try {
+    await saveInFlight;
+    status('Đã lưu');
+  } catch (error) {
+    status('Lưu chưa thành công', 'error');
+    throw error;
+  } finally {
+    saveInFlight = null;
+  }
+}
+
+function scheduleSave() {
+  revision += 1;
+  try{localStorage.setItem('comic-draft-'+project.id,JSON.stringify({at:Date.now(),project}));}catch{}
+  status('Đang lưu…', 'working');
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { flushSave().catch((error) => toast(error.message)); }, 230);
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) flushSave().catch(() => {});
+});
+window.addEventListener('beforeunload', (event) => {
+  if (savedRevision !== revision) {
+    void flushSave().catch(() => {});
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+
+function capture() {
+  return { assets: structuredClone(project.assets), meta: structuredClone(project.meta || {}), title: project.title, pages: structuredClone(project.pages), activePage, selectedPanel, selection, currentDivider };
+}
+
+function record(previous) {
+  past.push(previous);
+  if (past.length > 60) past.shift();
+  future = [];
+  scheduleSave();
+}
+
+function change(mutator) {
+  if (!page()) return;
+  const previous = capture();
+  mutator();
+  record(previous);
+  render();
+}
+
+function restore(from, to) {
+  if (!from.length || !project) return;
+  to.push(capture());
+  const previous = from.pop();
+  project.assets = previous.assets;
+  project.meta = previous.meta;
+  pro?.reset();
+  project.title = previous.title;
+  project.pages = previous.pages;
+  activePage = previous.activePage;
+  selectedPanel = previous.selectedPanel;
+  selection = previous.selection;
+  currentDivider = previous.currentDivider;
+  scheduleSave();
+  render();
+  renderAssets();
+  scrollToPage();
+}
+
+function assetUrl(asset, variant) {
+  const path = `${projectApi()}/assets/${asset.key}`;
+  return variant && /\.(png|jpeg)$/.test(asset.key) ? `${path}/${variant}` : path;
+}
+
+function loadAssetImage(asset, variant) {
+  const image = new Image();
+  if (variant === 'preview') image.fetchPriority = 'high';
+  const ready = new Promise((resolve, reject) => {
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error(`Không thể đọc ảnh “${asset.state}”.`));
+  });
+  image.src = assetUrl(asset, variant);
+  return { image, ready };
+}
+
+function imageEntry(id) {
+  const asset = assetOf(id);
+  if (!asset) return undefined;
+  if (!images.has(id)) {
+    const entry = loadAssetImage(asset, 'preview');
+    entry.ready.then(() => {
+      if (images.get(id) !== entry) return;
+      scheduleDraw();
+      scheduleThumbnails();
+    }).catch(() => {});
+    images.set(id, entry);
+  }
+  return images.get(id);
+}
+
+function trimImageCache() {
+  if (!project || exporting) return;
+  const retained = new Set(project.pages
+    .filter(entry => entry.id === activePage || visiblePages.has(entry.id))
+    .flatMap(entry => entry.items.filter(item => item.type === 'image' && !item.hidden).map(item => item.asset)));
+  for (const [id, entry] of images) {
+    if (!retained.has(id) && entry.image.complete) {
+      images.delete(id);
+      entry.image.onload = entry.image.onerror = null;
+      entry.image.src = '';
+    }
+  }
+}
+let thumbnailFrame;
+function scheduleThumbnails() {
+  if (thumbnailFrame) return;
+  thumbnailFrame = requestAnimationFrame(() => {
+    thumbnailFrame = null;
+    drawThumbnails();
+    trimImageCache();
+  });
+}
+
+function getImage(id) {
+  return imageEntry(id)?.image;
+}
+
+function draw() {
+  if (page() && !$('editor').hidden) drawPage(ctx, page(), getImage, {
+    guides: true, panel: selectedPanel, item: selection, zoom,
+    editLayout: tool === 'layout', divider: currentDivider, theme: canvasTheme
+  });
+  pro?.paint();
+}
+
+function scheduleDraw() {
+  cancelAnimationFrame(drawFrame);
+  drawFrame = requestAnimationFrame(draw);
+}
+
+const pageObserver = new IntersectionObserver(entries => {
+  for (const entry of entries) {
+    const id = entry.target.dataset.sheet;
+    if (entry.isIntersecting) {
+      visiblePages.add(id);
+      paintSheet(id);
+    } else {
+      visiblePages.delete(id);
+      if (id !== activePage) {
+        const offscreen = entry.target.querySelector('canvas');
+        offscreen.width = offscreen.height = 1;
+      }
+    }
+  }
+  trimImageCache();
+}, { root: stage, rootMargin: '250px' });
+
+function paintSheet(id) {
+  if (id === activePage) { scheduleDraw(); return; }
+  const sheet = $('board').querySelector(`[data-sheet="${id}"] canvas`);
+  const model = project?.pages.find(entry => entry.id === id);
+  if (!sheet || !model) return;
+  if (sheet.width !== 450) { sheet.width = 450; sheet.height = 600; }
+  drawPage(sheet.getContext('2d'), model, getImage);
+}
+
+function drawThumbnails() {
+  for (const id of visiblePages) paintSheet(id);
+}
+
+function renderPages() {
+  const index = project.pages.findIndex(entry => entry.id === activePage);
+  $('page-heading').textContent = nameOfPage(index);
+  $('work-context').textContent=`${page().status==='done'?'Hoàn tất':'Đang làm'} · ${nameOfPage(index)}${page().name?' · '+page().name:''}`;
+  $('new-page').disabled = project.pages.length >= maxPages;
+  $('copy-page').disabled = project.pages.length >= maxPages;
+  $('delete-page').disabled = project.pages.length <= 1;
+  $('previous-sheet').disabled = $('page-up').disabled = index === 0;
+  $('next-sheet').disabled = $('page-down').disabled = index === project.pages.length - 1;
+  $('page-menu-title').textContent = nameOfPage(index);
+  const key = project.pages.map(entry => entry.id+entry.name+entry.status).join(',');
+  if (key !== pageListKey) {
+    pageObserver.disconnect();
+    visiblePages.clear();
+    $('board').innerHTML = project.pages.map((entry, position) =>
+      `<article class="page-sheet" data-sheet="${entry.id}"><button type="button" class="sheet-label" data-open-page="${entry.id}">${nameOfPage(position)}${entry.name ? ` · ${escapeHtml(entry.name)}` : ''}${entry.status === 'done' ? ' ✓' : ''}</button><canvas width="1" height="1" tabindex="0" aria-label="${nameOfPage(position)} — bấm để chỉnh sửa"></canvas></article>`).join('');
+    $('page-jump').innerHTML = project.pages.map((entry, i) => `<option value="${entry.id}">${nameOfPage(i)} / ${project.pages.length}</option>`).join('');
+    for (const sheet of $('board').children) pageObserver.observe(sheet);
+    pageListKey = key;
+  }
+  $('page-jump').value = activePage;
+  const previousCanvas = canvas;
+  for (const sheet of $('board').children) {
+    const active = sheet.dataset.sheet === activePage;
+    sheet.classList.toggle('active', active);
+    sheet.querySelector('.sheet-label').setAttribute('aria-pressed', active);
+    const sheetCanvas = sheet.querySelector('canvas');
+    if (active) canvas = sheetCanvas;
+    else if (!visiblePages.has(sheet.dataset.sheet)) sheetCanvas.width = sheetCanvas.height = 1;
+  }
+  if (previousCanvas !== canvas || canvas.width !== WIDTH) {
+    canvas.width = WIDTH;
+    canvas.height = HEIGHT;
+    canvas.id = 'page-canvas';
+    if (previousCanvas && previousCanvas !== canvas) previousCanvas.removeAttribute('id');
+    ctx = canvas.getContext('2d');
+  }
+  $('board').style.setProperty('--page-width', `${WIDTH * zoom}px`);
+  $('board').style.setProperty('--page-height', `${HEIGHT * zoom}px`);
+  drawThumbnails();
+}
+
+function focusPage(id, scroll = true) {
+  if (!project?.pages.some(entry => entry.id === id) || pointer) return;
+  if (id !== activePage) {
+    choosePage(id);
+    render();
+  }
+  if (scroll) scrollToPage();
+}
+
+function scrollToPage() {
+  const sheet = canvas?.closest('.page-sheet');
+  if (!sheet) return;
+  stage.scrollLeft = sheet.offsetLeft - 30;
+}
+
+function activateSheet(event) {
+  const target = event.target.closest?.('.page-sheet');
+  if (target && target.dataset.sheet !== activePage && !pointer) focusPage(target.dataset.sheet, false);
+}
+
+function onCanvas(type, handler) {
+  stage.addEventListener(type, event => {
+    if (event.target.tagName !== 'CANVAS') return;
+    if (type !== 'dragover') activateSheet(event);
+    handler(event);
+  });
+}
+$('board').addEventListener('click', event => {
+  const id = event.target.closest('[data-open-page]')?.dataset.openPage;
+  if (id) focusPage(id);
+});
+$('page-jump').addEventListener('change', event => focusPage(event.target.value));
+function stepPage(offset) {
+  const index = project?.pages.findIndex(entry => entry.id === activePage) ?? -1;
+  const next = project?.pages[index + offset];
+  if (next) focusPage(next.id);
+}
+$('previous-sheet').addEventListener('click', () => stepPage(-1));
+$('next-sheet').addEventListener('click', () => stepPage(1));
+
+
+function renderAssets() {
+  if (!project) return;
+  const query = normalize($('asset-search').value.trim());
+  const grouped = new Map();
+  for (const asset of project.assets) {
+    if ($('favorites-only').checked && !asset.favorite) continue;
+    if (!normalize(`${asset.character} ${asset.state}`).includes(query)) continue;
+    if (!grouped.has(asset.character)) grouped.set(asset.character, []);
+    grouped.get(asset.character).push(asset);
+  }
+  const list = $('asset-list');
+  if (!grouped.size) {
+    list.innerHTML = query
+      ? '<div class="empty"><strong>Không tìm thấy ảnh</strong></div>'
+      : `<div class="empty"><span class="empty-icon">${icon('image', 21)}</span><strong>Thư viện đang trống</strong><p>Nhập thư mục nhân vật để kéo ảnh vào trang.</p></div>`;
+    return;
+  }
+  const scroll = list.scrollTop;
+  list.innerHTML = Array.from(grouped, ([character, entries]) => `
+    <section class="asset-group"><h3>${escapeHtml(character)}</h3><div class="asset-grid">
+      ${entries.map((asset) => `<button class="asset-card" type="button" draggable="true" data-asset="${asset.id}" title="${escapeHtml(`${asset.state} · Bấm để đặt vào khung đang chọn`)}"><img src="${assetUrl(asset, 'thumb')}" alt="" loading="lazy" decoding="async" fetchpriority="low" draggable="false"><span>${escapeHtml(asset.state)}</span></button>`).join('')}
+    </div></section>`).join('');
+  list.scrollTop = scroll;
+}
+
+function layoutCard(key, attribute, drag = false) {
+  return `<button type="button" class="layout-card" ${attribute}="${key}" ${drag ? 'draggable="true" aria-pressed="false"' : ''} title="${layouts[key].name}">
+    <canvas class="layout-preview" width="135" height="100" data-preview="${key}" aria-hidden="true"></canvas><span>${layouts[key].name}</span></button>`;
+}
+
+function paintLayoutPreviews(container) {
+  for (const preview of container.querySelectorAll('canvas[data-preview]')) {
+    const drawing = preview.getContext('2d');
+    const { panels } = geometry({ layout: preview.dataset.preview });
+    const scale = Math.min((preview.width - 20) / WIDTH, (preview.height - 11) / HEIGHT);
+    drawing.save();
+    drawing.translate((preview.width - WIDTH * scale) / 2, (preview.height - HEIGHT * scale) / 2);
+    drawing.scale(scale, scale);
+    drawing.fillStyle = '#fff';
+    drawing.fillRect(0, 0, WIDTH, HEIGHT);
+    panels.forEach(({ points }, index) => {
+      drawing.beginPath();
+      drawing.moveTo(...points[0]);
+      points.slice(1).forEach(point => drawing.lineTo(...point));
+      drawing.closePath();
+      drawing.fillStyle = layoutSwatches[index % layoutSwatches.length];
+      drawing.fill();
+      drawing.strokeStyle = canvasTheme.galaxy;
+      drawing.lineWidth = 16;
+      drawing.stroke();
+    });
+    drawing.restore();
+  }
+}
+
+function initPresets() {
+  const layoutsList = $('layout-list');
+  layoutsList.innerHTML = Object.keys(layouts).map(key => layoutCard(key, 'data-layout', true)).join('');
+  paintLayoutPreviews(layoutsList);
+  const homeLayouts = $('home-layouts');
+  homeLayouts.innerHTML = ['classic', 'columns', 'diagonal', 'grid'].map(key => layoutCard(key, 'data-home-layout')).join('');
+  paintLayoutPreviews(homeLayouts);
+  for (const group of ['bubble-list','tag-list']) {
+  const bubbles = $(group);
+  bubbles.innerHTML = Object.entries(bubbleStyles).filter(([,preset])=>Boolean(preset.tag) === (group === 'tag-list')).map(([key, preset]) =>
+    `<button type="button" class="layout-card" data-bubble="${key}" draggable="true" title="${preset.name}"><canvas class="layout-preview" width="160" height="102" aria-hidden="true"></canvas><span>${preset.name}</span></button>`).join('');
+  for (const button of bubbles.children) {
+    const style = button.dataset.bubble;
+    const preset = bubbleStyles[style];
+    drawBubble(button.querySelector('canvas').getContext('2d'), {
+      x: 16, y: 15, w: 128, h: 74, style, text: preset.text || (style === 'sfx' ? 'RẦM!' : 'Xin chào!'),
+      font: preset.font, fontSize: preset.tag ? 17 : 24, stroke: preset.stroke ?? 2, bold: preset.bold ?? true,
+      italic: preset.italic, tail: preset.tag ? 'none' : 'right', fill: preset.fill, color: preset.color || (style === 'sfx' ? '#fff' : '#192d30')
+    });
+  }
+  }
+}
+
+function renderLayouts() {
+  for (const button of $('layout-list').children) {
+    button.setAttribute('aria-pressed', page()?.layout === button.dataset.layout);
+  }
+}
+
+function field(name, label, content) {
+  return `<label class="field"><span>${label}</span>${content.replace('FIELD', `data-field="${name}" aria-label="${label}"`)}</label>`;
+}
+
+function input(name, label, value, attrs = '') {
+  return field(name, label, `<input FIELD value="${escapeHtml(value)}" ${attrs}>`);
+}
+
+function select(name, label, value, options) {
+  const choices = Object.entries(options).map(([key, title]) => (
+    `<option value="${key}" ${key === value ? 'selected' : ''}>${title}</option>`
+  )).join('');
+  return field(name, label, `<select FIELD>${choices}</select>`);
+}
+
+function action(name, symbol, label, pressed) {
+  return `<button type="button" class="button outlined" data-action="${name}" ${pressed === undefined ? '' : `aria-pressed="${pressed}"`}>${icon(symbol)}${label}</button>`;
+}
+
+const bubbleLabels = Object.fromEntries(Object.entries(bubbleStyles).map(([key, entry]) => [key, entry.name]));
+const fontLabels = Object.fromEntries(Object.entries(fonts).filter(([key]) => ['hand','handcaps','nunito','vietnam','roboto'].includes(key)).map(([key, entry]) => [key, entry.name]));
+const borderLabels = {solid:'Nét liền',dashed:'Nét đứt',dotted:'Nét chấm','hand-drawn':'Vẽ tay',none:'Không viền'};
+const borderKeys = ['borderColor', 'borderWidth', 'borderStyle'];
+const rangeNumber = (min, max, step = 1) => `type="number" min="${min}" max="${max}" step="${step}"`;
+
+function renderLayers() {
+  if (!page()) return;
+  const entries = [...page().items.filter(item => item.background && !item.free),
+    ...page().items.filter(item => !item.background && !item.free), ...page().items.filter(item => item.free)].reverse();
+  $('layer-list').innerHTML = entries.length ? entries.map(item => {
+    const name = item.type === 'bubble' ? item.text || 'Lời thoại' : assetOf(item.asset)?.state || 'Ảnh';
+    return `<div class="layer-row ${item.hidden ? 'layer-hidden' : ''}" data-layer="${item.id}" data-selected="${selection === item.id}">
+      <button type="button" class="layer-select" data-select-layer="${item.id}" aria-pressed="${selection === item.id}">${icon(item.type === 'bubble' ? 'bubble' : 'image', 15)}<span>${escapeHtml(name)}</span><small>${item.background ? 'Nền' : item.free ? 'Trang' : 'K' + (item.panel + 1)}</small></button>
+      <button type="button" class="layer-control" data-layer-action="hidden" aria-label="${item.hidden ? 'Hiện' : 'Ẩn'} ${escapeHtml(name)}" title="${item.hidden ? 'Hiện lớp' : 'Ẩn lớp'}">${icon(item.hidden ? 'eyeOff' : 'eye', 14)}</button>
+      <button type="button" class="layer-control" data-layer-action="locked" aria-label="${item.locked ? 'Mở khóa' : 'Khóa'} ${escapeHtml(name)}" title="${item.locked ? 'Mở khóa' : 'Khóa vị trí'}">${icon(item.locked ? 'lock' : 'unlock', 14)}</button></div>`;
+  }).join('') : '<p class="muted">Thêm ảnh hoặc lời thoại để bắt đầu.</p>';
+}
+$('layer-list').addEventListener('click', event => {
+  const id = event.target.closest('[data-layer]')?.dataset.layer;
+  const item = page()?.items.find(item => item.id === id);
+  if (!item) return;
+  const property = event.target.closest('[data-layer-action]')?.dataset.layerAction;
+  if (property) {
+    change(() => { item[property] = !item[property]; });
+    return;
+  }
+  selection = id;
+  selectedPanel = item.panel;
+  setTool('select');
+  renderInspector();
+  scheduleDraw();
+});
+
+function opacityField(item, key = 'opacity') {
+  const value = item.opacity ?? 100;
+  return `<label class="field opacity-field"><span>Độ mờ <output data-output="${key}">${value}%</output></span>
+    <input type="range" data-field="${key}" aria-label="Độ mờ" min="0" max="100" step="1" value="${value}"></label>`;
+}
+
+function fold(title, content, initiallyOpen = false) {
+  return `<details class="property-group" ${(foldState.get(title) ?? initiallyOpen) ? 'open' : ''}><summary>${title}</summary><div class="property-content">${content}</div></details>`;
+}
+
+function renderInspector() {
+  renderLayers();
+  const current = page();
+  if (!current) return;
+  const item = selected();
+  const titleNode = $('selection-title');
+  if (!item) {
+    const frame = frames()[selectedPanel];
+    const guide = tool === 'layout' ? divider() : null;
+    const style = current.panels?.[selectedPanel];
+    const border = frameBorder(current, selectedPanel);
+    const pageBorder = frameBorder(current, -1);
+    const background = current.items.find(item => item.background && item.panel === selectedPanel && !item.free);
+    const pageFields = `<div class="fields">${input('spacing', 'Lề và khe (px)', spacingOf(current), rangeNumber(0, 80, .1))}
+      ${input('pageRadius', 'Bo trang (px)', current.radius ?? 0, rangeNumber(0, 160))}</div>
+      <p class="property-caption">Viền mặc định · Khung chỉnh riêng sẽ giữ kiểu riêng.</p>
+      <div class="fields">${input('pageBorderColor', 'Màu viền chung', pageBorder.borderColor, 'type="color"')}${input('pageBorderWidth', 'Độ dày chung (px)', pageBorder.borderWidth, rangeNumber(0,32,.5))}</div>
+      ${select('pageBorderStyle', 'Kiểu viền chung', pageBorder.borderStyle, borderLabels)}
+      <div class="inspector-actions">${action('showLayouts', 'layouts', 'Chọn bố cục')}${action('editLayout', 'cursor', 'Chỉnh khung', tool === 'layout')}</div>`;
+    titleNode.textContent = guide ? 'Đường chia' : frame ? `Khung ${selectedPanel + 1}` : 'Trang truyện';
+    if (guide) {
+      const pair = dividerValues(current, guide);
+      inspector.innerHTML = `<p class="selection-note">Kéo hai đầu để tạo độ xéo. Kéo nút giữa để dời đường chia.</p>
+        <div class="fields">${input('dividerStart', guide.axis === 'x' ? 'Đầu trên (%)' : 'Đầu trái (%)', Math.round(pair[0] * 100), rangeNumber(6, 94))}
+        ${input('dividerEnd', guide.axis === 'x' ? 'Đầu dưới (%)' : 'Đầu phải (%)', Math.round(pair[1] * 100), rangeNumber(6, 94))}</div>
+        <div class="inspector-actions">${action('straighten', 'layouts', 'Làm thẳng')}${action('resetDivider', 'undo', 'Theo mẫu')}</div>
+        ${fold('Thiết lập trang', pageFields)}`;
+      return;
+    }
+    if (!frame) {
+      inspector.innerHTML = `<p class="selection-note">Chọn một khung, ảnh hoặc lời thoại trên trang để chỉnh sửa.</p>${pageFields}`;
+      return;
+    }
+    inspector.innerHTML = `<section class="insp-block">
+      <div class="frame-actions">${action('background', 'image', background ? 'Thay ảnh nền' : 'Tải ảnh nền')}
+      ${action('backgroundLibrary', 'folder', 'Chọn từ thư viện')}
+      ${background ? action('selectBackground', 'sliders', 'Chỉnh ảnh nền')+action('cropBackground','fit','Dời / cắt ảnh nền') : ''}</div>
+      ${background ? opacityField(background, 'backgroundOpacity') : ''}</section>
+      ${fold('Viền & nền khung', `<div class="fields">
+        ${input('panelBorderColor', 'Màu viền', border.borderColor, 'type="color"')}
+        ${input('panelBorderWidth', 'Độ dày viền (px)', border.borderWidth, rangeNumber(0,32,.5))}
+        ${input('panelFill', 'Màu nền', style?.fill || '#ffffff', 'type="color"')}
+        ${input('panelRadius', 'Bo góc (px)', style?.radius ?? current.radius ?? 0, rangeNumber(0,160))}</div>
+        ${select('panelBorderStyle', 'Kiểu viền', border.borderStyle, borderLabels)}
+        <div class="frame-actions compact-actions">${action('applyBorderToPage','check','Dùng viền này cho cả trang')}${action('inheritBorder','undo','Theo viền chung của trang')}
+        ${style?.radius !== undefined ? action('inheritRadius','undo','Theo bo trang') : ''}</div>`, true)}
+      ${fold('Thiết lập trang', pageFields)}`;
+    return;
+  }
+  titleNode.textContent = item.type === 'bubble' ? (bubbleStyles[item.style]?.tag ? 'Tag' : 'Lời thoại') : item.background ? 'Ảnh nền' : 'Ảnh';
+  const lockedSize = item.locked ? ' disabled' : '';
+  const sizes = `<p class="property-caption">${item.free ? 'Căn theo trang' : `Căn theo khung ${item.panel + 1}`} · Mũi tên: 1 px · Shift: 10 px</p><div class="alignment-controls">${['left','center','right','top','middle','bottom'].map((key,i)=>`<button type="button" class="icon-button outlined" data-align="${key}" title="${['Căn trái','Căn giữa ngang','Căn phải','Căn trên','Căn giữa dọc','Căn dưới'][i]}" aria-label="${['Căn trái','Căn giữa ngang','Căn phải','Căn trên','Căn giữa dọc','Căn dưới'][i]}" ${item.locked ? 'disabled' : ''}>${icon('align'+key)}</button>`).join('')}</div><div class="fields">${input('x','X (px)',Math.round(item.x),rangeNumber(-1800,1800) + lockedSize)}${input('y','Y (px)',Math.round(item.y),rangeNumber(-2400,2400) + lockedSize)}${input('w', 'Rộng (px)', Math.round(item.w), rangeNumber(25, 1800) + lockedSize)}${input('h', 'Cao (px)', Math.round(item.h), rangeNumber(25, 2400) + lockedSize)}</div>`;
+  const placement = select('placement', 'Hiển thị', item.free ? 'page' : 'frame', {page:'Tự do trên trang',frame:'Cắt theo khung'});
+  if (item.type === 'bubble') {
+    const typography = `<div class="fields">${select('align', 'Căn chữ', item.align || 'center', {left:'Trái',center:'Giữa',right:'Phải'})}
+      ${input('textPadding','Lề chữ (px)',item.textPadding ?? 12,rangeNumber(0,100))}${input('lineHeight', 'Giãn dòng', item.lineHeight ?? 1.18, rangeNumber(.9, 2.5, .01))}</div>
+      <div class="inspector-actions">${action('bold', 'type', 'In đậm', Boolean(item.bold))}${action('italic', 'type', 'In nghiêng', Boolean(item.italic))}
+      ${action('autoFit', 'fit', 'Tự vừa chữ', item.autoFit !== false)}${action('defaultFont','type','Dùng font này cho thoại mới')}</div>`;
+    const appearance = `<div class="fields">${select('style', 'Mẫu thoại', item.style, bubbleLabels)}
+      ${input('radius','Bo góc (px)',item.radius ?? 18,rangeNumber(0,120))}${input('tailCurve','Độ cong đuôi',item.tailCurve ?? .5,rangeNumber(0,1,.05))}${select('tail', 'Đuôi', item.tail, {left:'Trái',center:'Giữa',right:'Phải',none:'Không đuôi'})}
+      ${input('color', 'Màu chữ', item.color || '#142025', 'type="color"')}${input('fill', 'Màu nền', item.fill || '#ffffff', 'type="color"')}
+      ${input('outline', 'Màu viền', item.outline || '#142025', 'type="color"')}${input('stroke', 'Viền (px)', item.stroke ?? 4, rangeNumber(0, 24))}</div>${opacityField(item)}`;
+    inspector.innerHTML = `${field('text', 'Nội dung', `<textarea FIELD maxlength="1000" rows="3" placeholder="Viết lời thoại…">${escapeHtml(item.text)}</textarea>`)}
+      <div class="fields">${select('font', 'Font', item.font, {...fontLabels, ...(!fontLabels[item.font] && fonts[item.font] ? {[item.font]: fonts[item.font].name + ' · Font cũ'} : {})})}${input('fontSize', 'Cỡ chữ', item.fontSize || 32, rangeNumber(10,160))}</div><div class="font-sample" style="font-family:${escapeHtml((fonts[item.font] || fonts.hand).css)}">Tiếng Việt — Ắ Ề Ỡ Ự · Một ngày mới!</div>${isDialogue(item) ? `<div class="inspector-actions">${action('applyDialogueFont','type','Áp dụng font cho toàn bộ thoại')}</div>` : ''}
+      ${`<div class="placement-switch" role="group" aria-label="Phạm vi lời thoại">${action('speechFree','pages','Ra ngoài khung',Boolean(item.free))}${action('speechClip','panel','Cắt trong khung',!item.free)}</div>`}<p class="property-caption">Tự do: vượt khung · Cắt: chỉ hiện bên trong khung ${item.panel+1}.</p><div class="rotation-row">${input('rotation','Góc xoay (°)',Math.round((item.rotation || 0)*10)/10,rangeNumber(-180,180,.1))}${action('rotateLeft','rotate','−15°')}${action('rotateRight','rotate','+15°')}${action('resetRotation','undo','0°')}</div>${fold('Căn chữ & kiểu chữ', typography)}${bubbleStyles[item.style]?.tag ? `<div class="fields">${input('fill','Màu tag',item.fill || '#ffffff','type="color"')}${input('color','Màu chữ',item.color || '#142025','type="color"')}${input('outline','Màu viền',item.outline || '#142025','type="color"')}${input('stroke','Độ dày viền (px)',item.stroke ?? 2,rangeNumber(0,24))}${item.style === 'tag' ? input('radius','Bo góc tag (px)',item.radius ?? 12,rangeNumber(0,120)) : ''}</div>` : fold('Bong bóng & màu sắc', appearance)}${fold('Vị trí & kích thước', sizes)}`;
+  } else {
+    inspector.innerHTML = `<p class="selection-note">${escapeHtml(assetOf(item.asset)?.state || 'Ảnh trên trang')}</p>
+      <div class="frame-actions">${action('cover', 'fit', 'Phủ kín khung')}${action('contain', 'image', 'Vừa toàn bộ ảnh')}</div>
+      ${opacityField(item)}${placement}
+      <div class="inspector-actions">${action('flip', 'flip', 'Lật ngang')}${action('lock', item.locked ? 'lock' : 'unlock', item.locked ? 'Mở khóa' : 'Khóa vị trí', Boolean(item.locked))}</div>${fold('Vị trí & kích thước', sizes)}`;
+  }
+  inspector.innerHTML += '<p class="context-tip">Chuột phải để nhân bản, sắp lớp hoặc xóa.</p>';
+}
+
+function render() {
+  if (!project) return;
+  $('project-title').textContent = project.title;
+  $('undo').disabled = !past.length;
+  $('redo').disabled = !future.length;
+  $('export').disabled = exporting;
+  renderLayouts();
+  renderInspector();
+  renderPages();
+  scheduleDraw();
+}
+
+function chooseView(view, reveal = true) {
+  if (reveal) setPanel('library', true);
+  for (const tab of document.querySelectorAll('[data-view]')) {
+    const active = tab.dataset.view === view;
+    tab.setAttribute('aria-pressed', active);
+    tab.classList.toggle('active', active);
+    $(`${tab.dataset.view}-view`).hidden = !active;
+  }
+}
+
+function choosePage(id) {
+  pro?.reset();
+  backgroundTarget = null;
+  $('background-banner').hidden = true;
+  activePage = id;
+  selection = null;
+  selectedPanel = 0;
+  currentDivider = null;
+}
+
+function openProject(next, navigate = true) {
+  project = normalizeText(next);
+  try{localStorage.setItem("comic-recent-project",project.id);}catch{}
+  document.querySelector('.recovery-notice')?.remove();
+  try{const raw=localStorage.getItem('comic-draft-'+project.id);if(raw){const draft=JSON.parse(raw);if(draft.project?.id===project.id&&Array.isArray(draft.project.pages)){const note=document.createElement('div');note.className='recovery-notice';note.innerHTML='<span>Có bản nháp chưa lưu từ phiên trước.</span><button class="button primary">Khôi phục</button><button class="button outlined">Bỏ bản nháp</button>';document.body.append(note);note.querySelectorAll('button')[0].onclick=()=>{change(()=>{project.pages=draft.project.pages;project.assets=draft.project.assets;project.meta=draft.project.meta||{};project.title=draft.project.title;choosePage(project.pages[0].id);});renderAssets();note.remove();};note.querySelectorAll('button')[1].onclick=()=>{localStorage.removeItem('comic-draft-'+project.id);note.remove();};}}}catch{}
+  pageListKey = '';
+  let view;
+  try { view = JSON.parse(localStorage.getItem('comic-view-' + project.id)); } catch {}
+  const initialPage = project.pages.find(entry => entry.id === view?.page) || project.pages[0];
+  autoFit = !(view?.autoFit === false && Number.isFinite(view.zoom));
+  zoom = autoFit ? 0.5 : clamp(view.zoom, .12, 2);
+  choosePage(initialPage.id);
+  images.clear();
+  past = [];
+  future = [];
+  revision = savedRevision = 0;
+  $('home').hidden = true;
+  $('editor').hidden = false;
+  if (navigate && window.location.hash !== `#truyen/${project.id}`) window.history.pushState(null, '', `#truyen/${project.id}`);
+  setTool('select');
+  chooseView('assets', false);
+  $('asset-search').value = '';
+  renderAssets();
+  render();
+  status('Đã lưu');
+  if (autoFit) fitZoom();
+  else {
+    $('zoom-value').textContent = `${Math.round(zoom * 100)}%`;
+    stage.scrollTop = 0;
+    scrollToPage();
+  }
+}
+
+function changeLayout(layout) {
+  if (!page() || !layouts[layout] || (layout === page().layout && !page().cells)) return;
+  const before = frames();
+  change(() => {
+    const current = page();
+    const oldFills = current.panels || [];
+    current.layout = layout;
+    delete current.cells;
+    delete current.dividers;
+    currentDivider = null;
+    const after = frames();
+    current.panels = after.map((_, index) => oldFills[index] || {});
+    current.items.forEach((item) => {
+      if (item.free) return;
+      const previous = before[item.panel] || before[0];
+      item.panel = Math.min(item.panel, after.length - 1);
+      const next = after[item.panel];
+      const scale = Math.min(next.w / previous.w, next.h / previous.h);
+      const relX = (item.x + item.w / 2 - previous.x) / previous.w;
+      const relY = (item.y + item.h / 2 - previous.y) / previous.h;
+      item.w = Math.max(25, item.w * scale);
+      item.h = Math.max(25, item.h * scale);
+      item.x = next.x + relX * next.w - item.w / 2;
+      item.y = next.y + relY * next.h - item.h / 2;
+    });
+    selectedPanel = Math.min(selectedPanel ?? 0, after.length - 1);
+    if (selected()) selectedPanel = selected().panel;
+  });
+}
+
+function splitFrame(axis, ratio=.5, policy='fit') {
+  const current = page();
+  const index = selectedPanel;
+  if (!current || index == null) return;
+  const cells = splitCells(current,index,axis,ratio);
+  if (!cells) { toast('Khung quá nhỏ để chia tiếp hoặc trang đã đủ 32 khung.'); return; }
+  const before = frames()[index];
+  change(() => {
+    // Freeze inherited diagonal offsets before adopting custom cells.
+    current.dividers = Object.fromEntries(geometry(current).guides.map(g=>[g.key,dividerValues(current,g)]));
+    current.cells = cells;
+    const style = structuredClone(current.panels?.[index] || {});
+    current.panels = Array.from({length:cells.length},(_,i)=>i === index || i === index+1 ? structuredClone(style) : structuredClone(current.panels?.[i > index ? i-1 : i] || {}));
+    const after = frames();
+    const copies = [];
+    for (const item of current.items) {
+      if (item.panel > index) { item.panel++; continue; }
+      if (item.panel !== index || item.free) continue;
+      if(policy==='free'){item.free=true;item.background=false;continue;}
+      if (item.background) {
+        copies.push({...structuredClone(item),id:uid(),panel:index+1});
+        continue;
+      }
+      const cx = item.x + item.w/2, cy = item.y + item.h/2;
+      const second = axis === 'x' ? cx > before.x+before.w*ratio : cy > before.y+before.h*ratio;
+      item.panel = index + Number(second);
+      const target = after[item.panel];
+      if(policy==='keep')continue;
+      const scale = Math.min(1,target.w/item.w*.9,target.h/item.h*.9);
+      item.w *= scale; item.h *= scale;
+      item.x = clamp(item.x,target.x,target.x+target.w-item.w);
+      item.y = clamp(item.y,target.y,target.y+target.h-item.h);
+    }
+    current.items.push(...copies);
+    selection = null;
+    currentDivider = null;
+  });
+  setTool('layout');
+  renderInspector();
+  toast('Đã chia khung. Kéo đường chia hoặc hai đầu để chỉnh; ⌘/Ctrl+Z để hoàn tác.');
+}
+
+function addPage(copy = false) {
+  if (!project || project.pages.length >= maxPages) return;
+  change(() => {
+    const index = project.pages.findIndex((entry) => entry.id === activePage);
+    const entry = copy
+      ? { ...structuredClone(page()), id: uid() }
+      : { ...structuredClone(page()), id: uid(), items: [] };
+    if (copy) entry.items.forEach((item) => { item.id = uid(); });
+    project.pages.splice(index + 1, 0, entry);
+    choosePage(entry.id);
+  });
+  scrollToPage();
+}
+
+function movePage(offset) {
+  if (!project) return;
+  const index = project.pages.findIndex((entry) => entry.id === activePage);
+  if (!project.pages[index + offset]) return;
+  change(() => {
+    const [entry] = project.pages.splice(index, 1);
+    project.pages.splice(index + offset, 0, entry);
+  });
+  scrollToPage();
+}
+
+function removePage() {
+  if (!project || project.pages.length <= 1) return;
+  change(() => {
+    const index = project.pages.findIndex((entry) => entry.id === activePage);
+    project.pages.splice(index, 1);
+    choosePage(project.pages[Math.min(index, project.pages.length - 1)].id);
+  });
+  scrollToPage();
+  toast('Đã xóa trang. Bạn có thể hoàn tác.');
+}
+
+function place(item) {
+  page().items.push(item);
+  selection = item.id;
+  selectedPanel = item.panel;
+}
+
+function panelTarget(index) {
+  const panels = frames();
+  const panel = panels[index ?? 0];
+  return { panel, index: index ?? 0 };
+}
+
+function addBubble(index = selectedPanel, style = 'modern', point) {
+  const preset = bubbleStyles[style];
+  if (!page() || !preset) return;
+  const { panel, index: target } = panelTarget(index);
+  if (!panel) return;
+  const w = Math.min(preset.tag ? 300 : style === 'caption' ? 328 : 275, panel.w * .78);
+  const h = Math.min(preset.tag ? 72 : style === 'sfx' ? 125 : style === 'caption' ? 105 : 137, panel.h * .58);
+  setTool('select');
+  change(() => place({
+    id: uid(), type: 'bubble', panel: target, free: true, w, h,
+    x: clamp((point?.x ?? panel.x + panel.w / 2) - w / 2, 0, WIDTH - w),
+    y: clamp(point ? point.y - h / 2 : panel.y + Math.max(36/zoom, Math.min(45, panel.h * .12)), 0, HEIGHT - h),
+    text: preset.text || 'Nhập lời thoại…', style, rotation:0, stroke:preset.stroke ?? 3, tail:preset.tag ? 'none' : 'right', font: !preset.tag&&['modern','soft','oval','rounded','thought','whisper','shout'].includes(style)?(project.meta?.dialogueFont||'hand'):preset.font, lineHeight:1.28, fontSize: preset.tag ? 24 : style === 'sfx' ? 64 : 32,
+    bold: preset.bold ?? true, italic: preset.italic ?? false, color: preset.color || (style === 'sfx' ? '#ffffff' : '#142025'),
+    fill: preset.fill || '#ffffff', align: preset.align || 'center'
+  }));
+  const text = inspector.querySelector('textarea');
+  if (!point) {
+    setPanel('properties', true);
+    text.focus();
+    text.select();
+  }
+}
+
+async function addAsset(id, index = selectedPanel, position, background = false) {
+  if (!page() || !assetOf(id)) return;
+  const targetPage = activePage;
+  const projectId = project.id;
+  try {
+    const image = await imageEntry(id).ready;
+    if (project.id !== projectId || activePage !== targetPage) return;
+    const { panel, index: target } = panelTarget(index);
+    if (!panel) return;
+    const scale = background ? Math.max(panel.w / image.naturalWidth, panel.h / image.naturalHeight) : Math.min(panel.w * .8 / image.naturalWidth, panel.h * .82 / image.naturalHeight);
+    const w = Math.max(1, image.naturalWidth * scale);
+    const h = Math.max(1, image.naturalHeight * scale);
+    const x = clamp((position?.x ?? panel.x + panel.w / 2) - w / 2, panel.x, panel.x + panel.w - w);
+    const y = clamp((position?.y ?? panel.y + panel.h / 2) - h / 2, panel.y, panel.y + panel.h - h);
+    setTool('select');
+    change(() => {
+      if (background) page().items = page().items.filter(item => !(item.background && item.panel === target));
+      place({ id: uid(), type: 'image', asset: id, panel: target,
+        x: background ? panel.x + (panel.w - w) / 2 : x,
+        y: background ? panel.y + (panel.h - h) / 2 : y,
+        w, h, flip: false, background, opacity: 100, locked: background });
+    });
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+function fitImage(mode) {
+  const item = selected();
+  const image = item?.type === 'image' && getImage(item.asset);
+  if (!image?.naturalWidth) return;
+  change(() => {
+    const frame = frames()[item.panel] || frames()[0];
+    const ratio = (mode === 'cover' ? Math.max : Math.min)(frame.w / image.naturalWidth, frame.h / image.naturalHeight);
+    item.free = false;
+    item.w = image.naturalWidth * ratio;
+    item.h = image.naturalHeight * ratio;
+    item.x = frame.x + (frame.w - item.w) / 2;
+    item.y = frame.y + (frame.h - item.h) / 2;
+  });
+}
+
+function alignItem(direction) {
+  const item = selected();
+  if (!item || item.locked) return;
+  const box = item.free ? {x:0,y:0,w:WIDTH,h:HEIGHT} : frames()[item.panel];
+  if (!box) return;
+  change(() => {
+    if (direction === 'left') item.x = box.x;
+    if (direction === 'center') item.x = box.x + (box.w-item.w)/2;
+    if (direction === 'right') item.x = box.x + box.w-item.w;
+    if (direction === 'top') item.y = box.y;
+    if (direction === 'middle') item.y = box.y + (box.h-item.h)/2;
+    if (direction === 'bottom') item.y = box.y + box.h-item.h;
+  });
+}
+
+function isDialogue(item) {
+  return item.type === 'bubble' && ['modern', 'soft', 'oval', 'rounded', 'thought', 'whisper', 'shout'].includes(item.style);
+}
+
+const inspectorActions = {
+  applyDialogueFont: () => {
+    const item = selected();
+    if (!item || !isDialogue(item)) return;
+    const font = item.font || 'hand';
+    let count = 0;
+    change(() => {
+      for (const entry of project.pages) {
+        for (const bubble of entry.items) {
+          if (isDialogue(bubble)) {
+            bubble.font = font;
+            count += 1;
+          }
+        }
+      }
+      project.meta ??= {};
+      project.meta.dialogueFont = font;
+    });
+    toast(`Đã áp dụng ${fonts[font]?.name || font} cho ${count} lời thoại và đặt mặc định cho thoại mới. ⌘/Ctrl+Z để hoàn tác.`);
+  },
+  defaultFont:()=>{if(selected()?.type!=='bubble')return;change(()=>{project.meta??={};project.meta.dialogueFont=selected().font;});toast('Đã đặt font mặc định cho thoại mới trong truyện này.');},
+  speechFree: () => change(()=>{selected().free=true;}),
+  speechClip: () => change(()=>{selected().free=false;}),
+  rotateLeft: () => {if(selected() && !selected().locked) change(()=>{selected().rotation=clamp((selected().rotation || 0)-15,-180,180);});},
+  rotateRight: () => {if(selected() && !selected().locked) change(()=>{selected().rotation=clamp((selected().rotation || 0)+15,-180,180);});},
+  resetRotation: () => {if(selected() && !selected().locked) change(()=>{selected().rotation=0;});},
+  splitVertical: () => splitFrame('x'),
+  splitHorizontal: () => splitFrame('y'),
+  applyBorderToPage: () => change(() => {
+    Object.assign(page(), frameBorder(page(), selectedPanel));
+    for (const panel of page().panels || []) if (panel) for (const key of borderKeys) delete panel[key];
+  }),
+  inheritBorder: () => change(() => {
+    const panel = page().panels?.[selectedPanel];
+    if (panel) for (const key of borderKeys) delete panel[key];
+  }),
+  lock: () => change(() => { selected().locked = !selected().locked; }),
+  selectBackground: () => {
+    const item = page().items.find(item => item.background && item.panel === selectedPanel && !item.free);
+    if (!item) return;
+    selection = item.id;
+    setTool('select');
+    renderInspector();
+    scheduleDraw();
+  },
+  cropBackground: () => {const item=page().items.find(i=>i.background&&i.panel===selectedPanel&&!i.free);if(!item)return;change(()=>{item.locked=false;selection=item.id;});toast('Kéo ảnh để chọn vùng hiển thị; kéo góc để phóng ảnh. Khóa vị trí khi hoàn tất.');},
+  background: () => {
+    backgroundRequest = { projectId: project.id, pageId: activePage, panel: selectedPanel ?? 0 };
+    $('background-file').click();
+  },
+  backgroundLibrary: () => {
+    chooseView('assets');
+    toast('Bấm ảnh trong thư viện để đặt làm nền khung đang chọn.');
+    backgroundTarget = selectedPanel ?? 0;
+    $('background-banner').hidden = false;
+    $('background-banner-text').textContent = `Chọn ảnh nền cho khung ${backgroundTarget + 1}`;
+  },
+  cover: () => fitImage('cover'),
+  contain: () => fitImage('contain'),
+  panelBubble: () => chooseView('bubbles'),
+  editLayout: () => toggleLayout(),
+  inheritRadius: () => change(() => { delete page().panels[selectedPanel].radius; }),
+  straighten: () => {
+    const guide = divider();
+    if (!guide) return;
+    const pair = dividerValues(page(), guide);
+    const middle = (pair[0] + pair[1]) / 2;
+    change(() => { page().dividers = adjustedDivider(page(), guide, pair, [middle, middle]); });
+  },
+  resetDivider: () => {
+    const guide = divider();
+    if (!guide) return;
+    const original = dividerValues({ layout: page().layout }, guide);
+    change(() => { page().dividers = adjustedDivider(page(), guide, dividerValues(page(), guide), original); });
+  },
+  showLayouts: () => chooseView('layouts'),
+  deleteItem: () => removeItem(),
+  duplicateItem: () => {
+    const item = selected();
+    if (!item) return;
+    change(() => place({ ...item, id: uid(), x: item.x + 14, y: item.y + 14 }));
+  },
+  flip: () => change(() => { selected().flip = !selected().flip; }),
+  bold: () => change(() => { selected().bold = !selected().bold; }),
+  italic: () => change(() => { selected().italic = !selected().italic; }),
+  autoFit: () => change(() => { selected().autoFit = selected().autoFit === false; }),
+  front: () => layerItem(true),
+  back: () => layerItem(false)
+};
+
+function layerItem(front) {
+  if (!selected()) return;
+  change(() => {
+    const items = page().items;
+    const index = items.findIndex((entry) => entry.id === selection);
+    const [item] = items.splice(index, 1);
+    if (front) items.push(item);
+    else items.unshift(item);
+  });
+}
+
+function removeItem() {
+  if (!selected()) return;
+  change(() => {
+    page().items = page().items.filter((item) => item.id !== selection);
+    selection = null;
+  });
+}
+
+inspector.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-action]');
+  if (button) inspectorActions[button.dataset.action]();
+  const alignment = event.target.closest('[data-align]');
+  if (alignment && !alignment.disabled) alignItem(alignment.dataset.align);
+});
+
+function updateInspector(modelChange, first = true) {
+  const previous = first ? capture() : null;
+  modelChange();
+  if (previous) record(previous);
+  else scheduleSave();
+  $('undo').disabled = !past.length;
+  $('redo').disabled = !future.length;
+  scheduleDraw();
+  drawThumbnails(activePage);
+  renderLayers();
+}
+
+function changeInspectorValue(control, commit = true) {
+  const key = control.dataset.field;
+  if (!page() || !key || key === 'text') return;
+  const numeric = control.type === 'number' || control.type === 'range';
+  let value = control.value;
+  if (numeric) {
+    const typed = control.valueAsNumber;
+    if (!Number.isFinite(typed)) {
+      if (commit) control.value = control.defaultValue;
+      return;
+    }
+    value = clamp(typed, Number(control.min), Number(control.max));
+    if (!commit && value !== typed) return;
+  }
+
+  const current = page();
+  const item = selected();
+  if (key === 'placement' && item) {
+    change(() => { item.free = value === 'page'; if (item.free) item.background = false; });
+    return;
+  }
+  const update = (mutator) => {
+    updateInspector(mutator, !control.dataset.edited);
+    control.dataset.edited = 'true';
+  };
+  if (key === 'opacity' || key === 'backgroundOpacity') {
+    const target = key === 'opacity' ? item : current.items.find(item => item.background && item.panel === selectedPanel && !item.free);
+    if (target && (target.opacity ?? 100) !== value) update(() => { target.opacity = value; });
+    const output = inspector.querySelector(`[data-output="${key}"]`);
+    if (output) output.textContent = value + '%';
+  } else if (/^(panel|page)Border(Color|Width|Style)$/.test(key)) {
+    const local = key.startsWith('panel');
+    const property = key.replace(/^(panel|page)B/, 'b');
+    const effective = frameBorder(current, local ? selectedPanel : -1);
+    if (effective[property] !== value) update(() => {
+      if (local) {
+        current.panels ??= [];
+        current.panels[selectedPanel] = {...current.panels[selectedPanel], [property]:value};
+      } else current[property] = value;
+    });
+    if (!local && current.panels?.[selectedPanel]?.[property] === undefined) {
+      const linked = inspector.querySelector(`[data-field="panel${key.slice(4)}"]`);
+      if (linked) linked.value = value;
+    }
+  } else if (key === 'panelFill' || key === 'panelRadius') {
+    const property = key === 'panelFill' ? 'fill' : 'radius';
+    const fallback = property === 'fill' ? '#ffffff' : current.radius ?? 0;
+    if ((current.panels?.[selectedPanel]?.[property] ?? fallback) !== value) {
+      update(() => {
+        current.panels ??= [];
+        current.panels[selectedPanel] = { ...current.panels[selectedPanel], [property]: value };
+      });
+    }
+    if (key === 'panelRadius' && current.panels?.[selectedPanel]?.radius !== undefined && !inspector.querySelector('[data-action="inheritRadius"]')) {
+      inspector.querySelector('.compact-actions').insertAdjacentHTML('beforeend', action('inheritRadius', 'undo', 'Theo bo trang'));
+    }
+  } else if (key === 'spacing') {
+    value = adjustedSpacing(current, value);
+    if (spacingOf(current) !== value) {
+      update(() => { current.spacing = value; });
+      const frame = frames()[selectedPanel];
+      const size = inspector.querySelector('[data-frame-size]');
+      if (size && frame) size.textContent = `${Math.round(frame.w)} × ${Math.round(frame.h)}`;
+    }
+  } else if (key === 'pageRadius') {
+    if ((current.radius ?? 0) !== value) {
+      update(() => { current.radius = value; });
+      const radiusInput = inspector.querySelector('[data-field="panelRadius"]');
+      if (radiusInput && current.panels?.[selectedPanel]?.radius === undefined) {
+        radiusInput.defaultValue = radiusInput.value = value;
+      }
+    }
+  } else if (key === 'dividerStart' || key === 'dividerEnd') {
+    const guide = divider();
+    if (!guide) return;
+    const prior = dividerValues(current, guide);
+    const next = [...prior];
+    const index = key === 'dividerStart' ? 0 : 1;
+    if (value !== Math.round(prior[index] * 100)) {
+      next[index] = value / 100;
+      const offsets = adjustedDivider(current, guide, prior, next);
+      value = Math.round(offsets[guide.key][index] * 100);
+      if (offsets[guide.key][index] !== prior[index]) update(() => { current.dividers = offsets; });
+    }
+  } else if (item) {
+    if (item.locked && ['x','y','w','h','rotation'].includes(key)) return;
+    if (numeric && (key === 'w' || key === 'h') && item.type === 'image') {
+      const other = key === 'w' ? 'h' : 'w';
+      const ratio = item[other] / item[key];
+      value = Math.min(value, (other === 'w' ? 1800 : 2400) / ratio);
+      if (value !== Math.round(item[key])) {
+        update(() => {
+          item[key] = value;
+          item[other] = value * ratio;
+        });
+        const linked = inspector.querySelector(`[data-field="${other}"]`);
+        linked.defaultValue = linked.value = Math.round(item[other]);
+      }
+    } else if (value !== item[key]) {
+      update(() => { item[key] = value; });
+    }
+  }
+  if (numeric && commit) {
+    control.value = Number(value.toFixed(2));
+    control.defaultValue = control.value;
+  }
+}
+
+inspector.addEventListener('input', ({ target }) => {
+  if (target.dataset.field === 'text' && selected()) {
+    if (selected().text !== target.value) {
+      updateInspector(() => { selected().text = target.value; }, !target.dataset.edited);
+      target.dataset.edited = 'true';
+    }
+  } else if (target.type === 'number' || target.type === 'range' || target.type === 'color') {
+    changeInspectorValue(target, false);
+  }
+});
+inspector.addEventListener('change', ({ target }) => changeInspectorValue(target));
+inspector.addEventListener('focusout', ({ target }) => {
+  if ((target.type === 'number' || target.type === 'range') && target.value !== target.defaultValue) changeInspectorValue(target);
+  delete target.dataset.edited;
+});
+
+function position(event) {
+  const target = event.target.tagName === 'CANVAS' ? event.target : canvas;
+  const rect = target.getBoundingClientRect();
+  return { x: (event.clientX - rect.left) * WIDTH / rect.width, y: (event.clientY - rect.top) * HEIGHT / rect.height };
+}
+
+function panelAt(x, y) {
+  return page() ? frames().findIndex((frame, index) => includesPoint(frame, x, y)
+    && ctx.isPointInPath(panelPath(page(), frame, index), x, y)) : -1;
+}
+
+function findItem(x, y, index) {
+  const hit = item => !item.hidden && !item.locked && includesPoint(item, x, y);
+  return page().items.findLast(item => item.free && hit(item))
+    || page().items.findLast(item => !item.free && !item.background && item.panel === index && hit(item))
+    || page().items.findLast(item => !item.free && item.background && item.panel === index && hit(item));
+}
+
+function onHandle(item, x, y) {
+  if (!item || item.locked || item.hidden) return false;
+  ({x,y}=localPoint(item,x,y));
+  return Math.abs(x-item.x-item.w)<=10/zoom && Math.abs(y-item.y-item.h)<=10/zoom;
+}
+
+function onRotationHandle(item,x,y) {
+  if (!item || item.locked || item.hidden) return false;
+  ({x,y}=localPoint(item,x,y));
+  return Math.hypot(x-item.x-item.w/2,y-item.y+28/zoom)<=10/zoom;
+}
+
+function setTool(name) {
+  tool = name;
+  stage.classList.toggle('panning', tool === 'hand' || space);
+  for (const key of ['layout']) {
+    $(`${key}-tool`).classList.toggle('active', key === tool);
+    $(`${key}-tool`).setAttribute('aria-pressed', key === tool);
+  }
+  $('canvas-hint-text').textContent = tool === 'layout'
+    ? 'Kéo giữa để dời · Kéo đầu để tạo độ xéo · G để hoàn tất' : tool === 'hand' ? 'Kéo để di chuyển vùng nhìn · V để trở lại chỉnh sửa' : 'Cuộn ngang để xem trang · Giữ Space + kéo để di chuyển';
+  if (canvas) canvas.style.cursor = 'default';
+  scheduleDraw();
+}
+
+function toggleLayout() {
+  if (!page()) return;
+  const editing = tool !== 'layout';
+  if (editing) {
+    selection = null;
+    currentDivider = geometry(page()).guides[0]?.key ?? null;
+    chooseView('layouts');
+  }
+  setTool(editing ? 'layout' : 'select');
+  renderInspector();
+}
+
+function guideAt(x, y) {
+  let result = null;
+  let best = 13 / zoom;
+  const guides = geometry(page()).guides;
+  for (const guide of guides) {
+    for (const [handle, [a, b]] of Object.entries({ start: guide.startPoint, end: guide.endPoint, move: guide.midpoint })) {
+      const distance = Math.hypot(a - x, b - y);
+      if (distance < best) {
+        result = { guide, handle };
+        best = distance;
+      }
+    }
+  }
+  if (result) return result;
+  for (const guide of guides) {
+    const [a, b] = guide.startPoint;
+    const dx = guide.endPoint[0] - a;
+    const dy = guide.endPoint[1] - b;
+    const length = Math.hypot(dx, dy);
+    const t = ((x - a) * dx + (y - b) * dy) / (length * length);
+    if (t < 0 || t > 1) continue;
+    const distance = Math.abs(dx * (y - b) - dy * (x - a)) / length;
+    if (distance < best && distance < 7 / zoom) {
+      result = { guide, handle: 'move' };
+      best = distance;
+    }
+  }
+  return result;
+}
+
+function clearCanvasSelection() {
+  if (selection === null && selectedPanel === null && currentDivider === null) return;
+  selection = null;
+  selectedPanel = null;
+  currentDivider = null;
+  pro?.reset();
+  pro?.clearGuides();
+  renderInspector();
+  scheduleDraw();
+}
+
+stage.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || !page()) return;
+  if (tool === 'hand' || space) {
+    pointer = { mode: 'pan', id: event.pointerId, clientX: event.clientX, clientY: event.clientY, top: stage.scrollTop, left: stage.scrollLeft };
+    stage.setPointerCapture(event.pointerId);
+    stage.classList.add('dragging');
+    event.preventDefault();
+    return;
+  }
+  activateSheet(event);
+  if (event.target !== canvas) {
+    // Handle background presses before any canvas gesture captures the pointer.
+    // A captured pointer can send its later click to the stage too.
+    const rect = stage.getBoundingClientRect();
+    const insideViewport = event.clientX < rect.left + stage.clientWidth
+      && event.clientY < rect.top + stage.clientHeight;
+    if (insideViewport && (event.target === stage || event.target === $('board')
+        || event.target.matches('.page-sheet'))) clearCanvasSelection();
+    return;
+  }
+  const { x, y } = position(event);
+  const index = panelAt(x, y);
+  if (tool === 'layout') {
+    const hit = guideAt(x, y);
+    if (hit) {
+      const previous = capture();
+      currentDivider = hit.guide.key;
+      selection = null;
+      selectedPanel = null;
+      pointer = {
+        mode: 'divider', id: event.pointerId, x, y, previous,
+        guide: hit.guide, handle: hit.handle, baseline: [...dividerValues(page(), hit.guide)], moved: false
+      };
+      stage.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    } else {
+      currentDivider = null;
+      selectedPanel = index < 0 ? null : index;
+      selection = null;
+    }
+    canvas.focus({ preventScroll: true });
+    renderInspector();
+    scheduleDraw();
+    return;
+  }
+  const current = selected();
+  const rotating = onRotationHandle(current,x,y);
+  const resizing = !rotating && onHandle(current, x, y);
+  const item = resizing || rotating ? current : findItem(x, y, index);
+  const previous = item ? capture() : null;
+  selection = item?.id ?? null;
+  selectedPanel = item?.panel ?? (index < 0 ? null : index);
+  renderInspector();
+  scheduleDraw();
+  canvas.focus({ preventScroll: true });
+  if (item) {
+    pointer = { mode: rotating ? 'rotate' : resizing ? 'size' : 'move', id: event.pointerId, x, y, previous, base: { ...item }, moved: false };
+    stage.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  }
+});
+
+stage.addEventListener('pointermove', (event) => {
+  if (pointer?.id !== event.pointerId) {
+    if (tool === 'hand' || space || event.target !== canvas || !page()) return;
+    const { x, y } = position(event);
+    if (tool === 'layout') {
+      const hit = guideAt(x, y);
+      canvas.style.cursor = !hit ? 'default' : hit.guide.axis === 'x' ? 'ew-resize' : 'ns-resize';
+      return;
+    }
+    canvas.style.cursor = onRotationHandle(selected(),x,y) ? 'grab' : onHandle(selected(), x, y) ? 'nwse-resize' : findItem(x, y, panelAt(x, y)) ? 'move' : 'default';
+    return;
+  }
+  if (pointer.mode === 'pan') {
+    stage.scrollTop = pointer.top - event.clientY + pointer.clientY;
+    stage.scrollLeft = pointer.left - event.clientX + pointer.clientX;
+    return;
+  }
+  const { x, y } = position(event);
+  const dx = x - pointer.x;
+  const dy = y - pointer.y;
+  if (!pointer.moved && Math.hypot(dx, dy) * zoom < 2) return;
+  pointer.moved = true;
+  if (pointer.mode === 'divider') {
+    const { guide, handle, baseline } = pointer;
+    const horizontal = guide.axis === 'x';
+    const range = (horizontal ? WIDTH : HEIGHT) - 2 * spacingOf(page());
+    const delta = (horizontal ? dx : dy) / range;
+    const applied = handle === 'move' ? clamp(delta, .06 - Math.min(...baseline), .94 - Math.max(...baseline)) : delta;
+    const requested = baseline.map((value, i) => {
+      if (handle !== 'move' && i !== Number(handle === 'end')) return value;
+      const next = value + applied;
+      return event.shiftKey ? Math.round(next * 20) / 20 : next;
+    });
+    page().dividers = adjustedDivider(page(), guide, baseline, requested);
+    const values = page().dividers[guide.key];
+    inspector.querySelector('[data-field="dividerStart"]').value = Math.round(values[0] * 100);
+    inspector.querySelector('[data-field="dividerEnd"]').value = Math.round(values[1] * 100);
+    scheduleDraw();
+    return;
+  }
+  const item = selected();
+  if (!item || item.locked) return;
+  const base = pointer.base;
+  if (pointer.mode === 'rotate') {
+    const cx=base.x+base.w/2,cy=base.y+base.h/2;
+    let degrees=(base.rotation || 0)+(Math.atan2(y-cy,x-cx)-Math.atan2(pointer.y-cy,pointer.x-cx))*180/Math.PI;
+    if (event.shiftKey) degrees=Math.round(degrees/15)*15;
+    item.rotation=Math.round((((degrees+180)%360+360)%360-180)*10)/10;
+    const control=inspector.querySelector('[data-field="rotation"]');
+    if(control) control.value=Math.round(item.rotation);
+  } else if (pointer.mode === 'size') {
+    const angle=(base.rotation || 0)*Math.PI/180;
+    const localDx=dx*Math.cos(angle)+dy*Math.sin(angle);
+    const localDy=-dx*Math.sin(angle)+dy*Math.cos(angle);
+    if (item.type === 'image') {
+      const scale = clamp(1 + (localDx * base.w + localDy * base.h) / (base.w ** 2 + base.h ** 2),
+        Math.min(1, Math.min(24 / base.w, 24 / base.h)), Math.min(1800 / base.w, 2400 / base.h));
+      item.w = base.w * scale;
+      item.h = base.h * scale;
+    } else {
+      item.w = clamp(base.w + localDx, 50, 1800);
+      item.h = clamp(base.h + localDy, 42, 2400);
+    }
+    const dw=item.w-base.w,dh=item.h-base.h;
+    item.x=base.x+(dw*Math.cos(angle)-dh*Math.sin(angle)-dw)/2;
+    item.y=base.y+(dw*Math.sin(angle)+dh*Math.cos(angle)-dh)/2;
+  } else {
+    const index = panelAt(x, y);
+    if (index >= 0 && !item.free && !item.background) item.panel = selectedPanel = index;
+    const panel = item.free ? {x:0,y:0,w:WIDTH,h:HEIGHT} : frames()[item.panel];
+    const visibleW = Math.min(40, item.w);
+    const visibleH = Math.min(40, item.h);
+    item.x = clamp(base.x + dx, panel.x + visibleW - item.w, panel.x + panel.w - visibleW);
+    item.y = clamp(base.y + dy, panel.y + visibleH - item.h, panel.y + panel.h - visibleH);
+    pro?.snap(item,event.altKey);
+  }
+  scheduleDraw();
+});
+
+function finishDrag(event, cancelled = false) {
+  if (pointer?.id !== event.pointerId) return;
+  const gesture = pointer;
+  pro?.clearGuides();
+  pointer = null;
+  stage.classList.remove('dragging');
+  if (gesture.moved) {
+    if (cancelled) {
+      project.pages = gesture.previous.pages;
+      selection = gesture.previous.selection;
+      selectedPanel = gesture.previous.selectedPanel;
+      currentDivider = gesture.previous.currentDivider;
+    } else {
+      record(gesture.previous);
+    }
+    render();
+  }
+}
+
+stage.addEventListener('pointerup', (event) => finishDrag(event));
+stage.addEventListener('pointercancel', event => finishDrag(event, true));
+stage.addEventListener('lostpointercapture', event => finishDrag(event, true));
+
+onCanvas('dblclick', (event) => {
+  if (!page() || tool !== 'select') return;
+  const { x, y } = position(event);
+  const index = panelAt(x, y);
+  const item = findItem(x, y, index);
+  if (item?.type === 'bubble') {
+    setPanel('properties', true);
+    inspector.querySelector('textarea')?.focus();
+  } else if (!item && index >= 0) {
+    addBubble(index);
+  }
+});
+
+const dragTypes = [
+  { id: 'asset-list', selector: '[data-asset]', key: 'asset', mime: assetMime },
+  { id: 'tag-list', selector: '[data-bubble]', key: 'bubble', mime: bubbleMime },
+  { id: 'bubble-list', selector: '[data-bubble]', key: 'bubble', mime: bubbleMime },
+  { id: 'layout-list', selector: '[data-layout]', key: 'layout', mime: layoutMime }
+];
+for (const { id, selector, key, mime } of dragTypes) {
+  $(id).addEventListener('dragstart', (event) => {
+    const value = event.target.closest(selector)?.dataset[key];
+    if (!value) return;
+    event.dataTransfer.setData(mime, value);
+    event.dataTransfer.effectAllowed = 'copy';
+  });
+}
+
+onCanvas('dragover', (event) => {
+  const drag = dragTypes.find(({ mime }) => event.dataTransfer.types.includes(mime));
+  if (!drag) return;
+  event.preventDefault();
+  const { x, y } = position(event);
+  const targetPage = project.pages.find(entry => entry.id === event.target.closest('.page-sheet').dataset.sheet);
+  const insideFrame = geometry(targetPage).panels.some((panel, index) => includesPoint(panel, x, y) && ctx.isPointInPath(panelPath(targetPage, panel, index), x, y));
+  event.dataTransfer.dropEffect = drag.mime === layoutMime || drag.mime === bubbleMime || insideFrame ? 'copy' : 'none';
+});
+
+onCanvas('drop', (event) => {
+  const drag = dragTypes.find(({ mime }) => event.dataTransfer.types.includes(mime));
+  if (!drag) return;
+  event.preventDefault();
+  const value = event.dataTransfer.getData(drag.mime);
+  if (drag.mime === layoutMime) {
+    applyLayout(value);
+    return;
+  }
+  const point = position(event);
+  const index = panelAt(point.x, point.y);
+  if (index < 0 && drag.mime !== bubbleMime) return;
+  if (drag.mime === bubbleMime) addBubble(index < 0 ? 0 : index, value, point);
+  else void addAsset(value, index, point);
+});
+
+$('asset-list').addEventListener('click', (event) => {
+  const id = event.target.closest('[data-asset]')?.dataset.asset;
+  if (id && backgroundTarget !== null) {
+    const target = backgroundTarget;
+    backgroundTarget = null;
+    $('background-banner').hidden = true;
+    void addAsset(id, target, undefined, true);
+  } else if (id) void addAsset(id);
+});
+
+function zoomTo(value, fit = false) {
+  if (!canvas) return;
+  autoFit = fit;
+  const rect = canvas.getBoundingClientRect();
+  const stageRect = stage.getBoundingClientRect();
+  const anchorX = (stageRect.left + stage.clientWidth / 2 - rect.left) / zoom;
+  const anchorY = (stageRect.top + stage.clientHeight / 2 - rect.top) / zoom;
+  zoom = clamp(value, .12, 2);
+  $('board').style.setProperty('--page-width', `${WIDTH * zoom}px`);
+  $('board').style.setProperty('--page-height', `${HEIGHT * zoom}px`);
+  $('zoom-value').textContent = `${Math.round(zoom * 100)}%`;
+  if (fit) {
+    scrollToPage();
+    stage.scrollTop = 0;
+  } else {
+    const next = canvas.getBoundingClientRect();
+    stage.scrollLeft += next.left + anchorX * zoom - stageRect.left - stage.clientWidth / 2;
+    stage.scrollTop += next.top + anchorY * zoom - stageRect.top - stage.clientHeight / 2;
+  }
+  scheduleDraw();
+}
+
+function fitZoom() {
+  if (!stage.clientWidth || !stage.clientHeight || !canvas) return;
+  zoomTo(Math.min((stage.clientWidth - 65) / WIDTH, (stage.clientHeight - 85) / HEIGHT, 1), true);
+}
+
+stage.addEventListener('wheel', event => {
+  if (event.ctrlKey || event.metaKey) {
+    event.preventDefault();
+    zoomTo(zoom * Math.exp(-event.deltaY * .008));
+  } else if (stage.scrollHeight <= stage.clientHeight + 2 && Math.abs(event.deltaX) < Math.abs(event.deltaY)) {
+    event.preventDefault();
+    const scale = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? stage.clientWidth : 1;
+    stage.scrollLeft += event.deltaY * scale;
+  }
+}, { passive: false });
+
+// Panel toggles change the workspace, not the user's chosen view. Only
+// refit after a real window resize, once it has settled.
+let viewportResizeTimer;
+window.addEventListener('resize', () => {
+  clearTimeout(viewportResizeTimer);
+  viewportResizeTimer = setTimeout(() => {
+    if (!autoFit || $('editor').hidden || !canvas) return;
+    const next = Math.min((stage.clientWidth - 65) / WIDTH, (stage.clientHeight - 85) / HEIGHT, 1);
+    zoomTo(next);
+    autoFit = true;
+  }, 140);
+});
+$('zoom-in').addEventListener('click', () => zoomTo(zoom * 1.2));
+$('zoom-out').addEventListener('click', () => zoomTo(zoom / 1.2));
+$('zoom-fit').addEventListener('click', fitZoom);
+$('layout-tool').addEventListener('click', toggleLayout);
+$('undo').addEventListener('click', () => restore(past, future));
+$('redo').addEventListener('click', () => restore(future, past));
+$('new-page').addEventListener('click', () => addPage());
+$('copy-page').addEventListener('click', () => addPage(true));
+$('delete-page').addEventListener('click', removePage);
+$('page-up').addEventListener('click', () => movePage(-1));
+$('page-down').addEventListener('click', () => movePage(1));
+$('asset-search').addEventListener('input', renderAssets);
+
+for (const tab of document.querySelectorAll('[data-view]')) {
+  tab.addEventListener('click', () => chooseView(tab.dataset.view));
+}
+function applyLayout(layout) {
+  if (!layouts[layout] || !page()) return;
+  changeLayout(layout);
+  if (tool !== 'layout') toggleLayout();
+  else {
+    currentDivider = geometry(page()).guides[0]?.key ?? null;
+    renderInspector();
+    scheduleDraw();
+  }
+}
+$('layout-list').addEventListener('click', (event) => {
+  const layout = event.target.closest('[data-layout]')?.dataset.layout;
+  if (layout) applyLayout(layout);
+});
+for (const id of ['bubble-list','tag-list']) $(id).addEventListener('click', (event) => {
+  const style = event.target.closest('[data-bubble]')?.dataset.bubble;
+  if (style) addBubble(selectedPanel, style);
+});
+
+document.addEventListener('keydown', (event) => {
+  if (!$('home').hidden || !page() || pointer || document.querySelector('dialog[open]') || event.target.closest('input, textarea, select, [contenteditable]')) return;
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
+    event.preventDefault();
+    if (event.shiftKey) restore(future, past);
+    else restore(past, future);
+    return;
+  }
+  if (event.metaKey || event.ctrlKey || event.altKey) return;
+  if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key) && event.target === canvas && selected()) {
+    event.preventDefault();
+    const item = selected();
+    if (item.locked || item.hidden) return;
+    const step = event.shiftKey ? 10 : 1;
+    updateInspector(() => {
+      item.x += event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0;
+      item.y += event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0;
+    }, !event.repeat);
+    for (const key of ['x','y']) {
+      const control = inspector.querySelector(`[data-field="${key}"]`);
+      if (control) control.value = Math.round(item[key]);
+    }
+    return;
+  }
+  switch (event.key.toLowerCase()) {
+    case ' ': {
+      if (event.target.closest('button')) break;
+      event.preventDefault();
+      space = true;
+      setTool(tool);
+      break;
+    }
+    case 'pagedown':
+    case 'pageup': {
+      event.preventDefault();
+      stepPage(event.key.toLowerCase() === 'pagedown' ? 1 : -1);
+      break;
+    }
+    case 'v': setTool('select'); renderInspector(); break;
+    case 'h': setTool('hand'); renderInspector(); break;
+    case 'g': if (!event.repeat) toggleLayout(); break;
+    case 't': if (!event.repeat) chooseView('bubbles'); break;
+    case 'delete':
+    case 'backspace':
+      event.preventDefault();
+      removeItem();
+      break;
+    case 'escape':
+      clearCanvasSelection();
+      break;
+    default: break;
+  }
+});
+
+document.addEventListener('keyup', (event) => {
+  if (event.key === ' ' && space) {
+    space = false;
+    setTool(tool);
+  }
+});
+window.addEventListener('blur', () => { space = false; setTool(tool); });
+
+function fileEntry(file) {
+  const dot = file.name.lastIndexOf('.');
+  const extension = supported.get(file.name.slice(dot + 1).toLowerCase());
+  if (dot <= 0 || !extension) return null;
+  const path = (file.webkitRelativePath || '').split('/').filter(Boolean);
+  const filename = file.name.slice(0, dot);
+  return { file, path, filename, extension };
+}
+
+function prepareImport(input, isFolder) {
+  if (!project || importing || switching) return;
+  pendingImport = Array.from(input.files, fileEntry).filter(Boolean);
+  const selectedFiles = input.files.length;
+  input.value = '';
+  if (!pendingImport.length) {
+    toast('Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG.');
+    return;
+  }
+  const root = pendingImport[0].path[0];
+  const skipped = selectedFiles - pendingImport.length;
+  const description = skipped ? ` ${skipped} tệp có định dạng khác sẽ được bỏ qua.` : '';
+  $('import-description').textContent = isFolder
+    ? `${pendingImport.length} ảnh trong “${root || 'thư mục'}”. Để trống tên nếu muốn nhóm theo thư mục con.${description}`
+    : `${pendingImport.length} ảnh. Tên tệp sẽ dùng làm tên trạng thái.${description}`;
+  $('character-name').value = '';
+  $('character-name').required = !isFolder;
+  $('character-names').replaceChildren(...[...new Set(project.assets.map((asset) => asset.character))]
+    .map((name) => Object.assign(document.createElement('option'), { value: name })));
+  $('import-dialog').showModal();
+}
+
+async function checkImage(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = reject;
+      image.src = url;
+    });
+    return Boolean(image.naturalWidth && image.naturalHeight);
+  } catch {
+    return false;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function friendlyName(value) {
+  return value.replace(/[_-]+/g, ' ').trim();
+}
+
+$('import-folder').addEventListener('click', () => { if (project) $('folder').click(); });
+$('import-files').addEventListener('click', () => { if (project) $('files').click(); });
+$('folder').addEventListener('change', () => prepareImport($('folder'), true));
+$('files').addEventListener('change', () => prepareImport($('files'), false));
+$('import-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (importing || !pendingImport.length) return;
+  const entered = $('character-name').value.trim().normalize('NFC');
+  if (!entered && $('character-name').required) {
+    $('character-name').focus();
+    return;
+  }
+  importing = true;
+  const button = event.submitter;
+  button.disabled = true;
+  $('import-dialog').querySelector('[data-close]').disabled = true;
+  $('character-name').disabled = true;
+  const endpoint = projectApi();
+  let errors = 0;
+  let added = 0;
+  try {
+    for (const [index, entry] of pendingImport.entries()) {
+      $('import-description').textContent = `Đang nhập ảnh ${index + 1} / ${pendingImport.length}…`;
+      const { file, path, filename, extension } = entry;
+      const character = entered || friendlyName(path.length > 2 ? path[1] : path[0] || 'Nhân vật');
+      const stateParts = path.slice(entered ? 1 : 2, -1).map(friendlyName);
+      const state = [...stateParts, friendlyName(filename) || filename].filter(Boolean).join(' / ');
+      const id = uid();
+      const key = `${id}.${extension}`;
+      if (file.size > 24 * 1024 * 1024 || !(await checkImage(file))) {
+        errors++;
+        continue;
+      }
+      try {
+        await api(`${endpoint}/assets/${key}`, { method: 'PUT', body: file });
+        project.assets.push({ id, key, character: character || 'Nhân vật', state });
+        added++;
+      } catch {
+        errors++;
+      }
+    }
+    if (added) {
+      scheduleSave();
+      renderAssets();
+      await flushSave();
+    }
+    $('import-dialog').close();
+    toast(added
+      ? `Đã nhập ${added} ảnh.${errors ? ` ${errors} ảnh không nhập được.` : ''}`
+      : 'Không nhập được ảnh. Kiểm tra định dạng và dung lượng (tối đa 24 MB/ảnh).');
+  } catch (error) {
+    $('import-description').textContent = error.message;
+  } finally {
+    pendingImport = [];
+    importing = false;
+    button.disabled = false;
+    $('import-dialog').querySelector('[data-close]').disabled = false;
+    $('character-name').disabled = false;
+  }
+});
+
+let viewingTrash = false;
+function renderHome() {
+  const active = folders.find(folder => folder.id === currentFolder);
+  const visible = libraryProjects.filter(entry => Boolean(entry.trashed) === viewingTrash);
+  const filtered = active && !viewingTrash ? visible.filter(entry => entry.folderId === active.id) : visible;
+  $('home-projects-heading').textContent = viewingTrash ? 'Thùng rác' : active ? active.name : 'Tất cả truyện';
+  document.querySelector('.home-hero').hidden = viewingTrash;
+  document.querySelector('.home-templates').hidden = viewingTrash;
+  $('trash-projects').setAttribute('aria-current', viewingTrash ? 'page' : 'false');
+  $('home-project-count').textContent = `${filtered.length} truyện`;
+  $('folder-finder').hidden = !active || viewingTrash;
+  if (active || viewingTrash) $('all-projects').removeAttribute('aria-current');
+  else $('all-projects').setAttribute('aria-current', 'page');
+  $('folder-list').innerHTML = folders.map(folder => `<button type="button" class="nav-button" data-folder="${folder.id}" ${folder.id === currentFolder ? 'aria-current="page"' : ''}>
+    ${icon('folder', 16)} <span class="nav-name">${escapeHtml(folder.name)}</span>
+    <span class="nav-count">${libraryProjects.filter(entry => !entry.trashed && entry.folderId === folder.id).length}</span></button>`).join('');
+  let lastId;try{lastId=localStorage.getItem('comic-recent-project');}catch{}
+  const recent=filtered.find(entry=>entry.id===lastId)||filtered[0];
+  $('resume-project').hidden=!recent;$('resume-meta').hidden=!recent;
+  $('hero-create').classList.toggle('primary',!recent);$('hero-create').classList.toggle('outlined',Boolean(recent));
+  $('home-eyebrow').textContent=recent?(recent.completedPages===recent.pages?'DỰ ÁN ĐÃ HOÀN TẤT':'TIẾP TỤC ĐANG LÀM'):'KHÔNG GIAN SÁNG TÁC';
+  $('home-title').textContent=recent?recent.title:'Câu chuyện bắt đầu từ đây.';
+  $('home-description').textContent=recent?'Trở lại trang đang vẽ. Ý tưởng của bạn vẫn ở đây.':'Chọn bố cục, thêm nhân vật và kể câu chuyện theo cách của bạn.';
+  if(recent){$('resume-project').dataset.project=recent.id;$('resume-meta').innerHTML=`<span>${recent.pages} trang</span><span>${recent.completedPages||0}/${recent.pages} trang đánh dấu xong</span><time data-saved-at="${escapeHtml(recent.updatedAt)}" title="${escapeHtml(formatDate.format(new Date(recent.updatedAt)))}">Lưu ${timeAgo(recent.updatedAt)}</time>`;}
+  const list = $('home-projects');
+  if (!filtered.length) {
+    list.innerHTML = `<div class="empty-projects"><div><strong>${viewingTrash ? 'Thùng rác đang trống' : active ? 'Thư mục đang trống' : 'Chưa có truyện'}</strong>
+      <p>${viewingTrash ? 'Dự án đã xóa sẽ xuất hiện ở đây để khôi phục.' : active ? 'Tạo truyện để bắt đầu trong thư mục này.' : 'Tạo truyện hoặc chọn một bố cục bên dưới.'}</p></div>
+      <button type="button" class="button outlined" data-empty-create ${viewingTrash ? 'hidden' : ''}>${icon('plus', 16)} Tạo truyện</button></div>`;
+    return;
+  }
+  list.innerHTML = filtered.map(entry => {
+    const updated = new Date(entry.updatedAt);
+    const done=entry.completedPages||0;const complete=done===entry.pages;
+    const date=Number.isNaN(updated.valueOf())?'':formatDate.format(updated);
+    return `<div class="project-card"><button type="button" data-project="${entry.id}" class="project-tile" aria-label="${escapeHtml(entry.title)}">
+      <span class="tile-preview"><canvas width="135" height="180" data-preview="${Object.hasOwn(layouts, entry.layout) ? entry.layout : 'classic'}" aria-hidden="true"></canvas></span>
+      <span class="tile-details"><span class="project-state ${complete?'complete':''}">${entry.trashed?'Trong thùng rác':complete?'Hoàn tất':'Đang làm'}</span><strong title="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</strong><small>${entry.pages} trang · ${done} trang đánh dấu xong</small><time data-saved-at="${escapeHtml(entry.updatedAt)}" title="${escapeHtml(date)}">Lưu ${timeAgo(entry.updatedAt)}</time></span></button><button type="button" class="project-more icon-button" data-project-menu="${entry.id}" aria-haspopup="menu" aria-label="Thao tác với ${escapeHtml(entry.title)}" title="Thao tác dự án">⋯</button></div>`;
+  }).join('');
+  paintLayoutPreviews(list);
+}
+
+async function loadHome() {
+  [folders, libraryProjects] = await Promise.all([api('/api/folders'), api('/api/projects')]);
+  if (!folders.some(folder => folder.id === currentFolder)) currentFolder = null;
+  libraryProjects=normalizeText(libraryProjects);
+  folders=normalizeText(folders);
+  renderHome();
+  for (const id of ['hero-create', 'hero-folder']) $(id).disabled = false;
+}
+
+function formMessage(form, message) {
+  let node = form.querySelector('[data-form-message]');
+  if (!node) {
+    node = document.createElement('p');
+    node.dataset.formMessage = '';
+    node.setAttribute('role', 'alert');
+    form.querySelector('.dialog-actions').before(node);
+  }
+  node.textContent = message;
+  node.hidden = !message;
+}
+
+function showCreate(layout = 'classic') {
+  if (switching) return;
+  $('create-title').value = '';
+  $('create-folder').innerHTML = '<option value="">Thư mục gốc</option>' + folders.map(folder =>
+    `<option value="${folder.id}">${escapeHtml(folder.name)}</option>`).join('');
+  $('create-folder').value = currentFolder || '';
+  $('create-layout').innerHTML = Object.entries(layouts).map(([key, item]) =>
+    `<option value="${key}">${item.name}</option>`).join('');
+  $('create-layout').value = layout;
+  formMessage($('create-form'), '');
+  $('create-dialog').showModal();
+  $('create-title').focus();
+}
+
+function showFolder() {
+  if (switching) return;
+  $('folder-name').value = '';
+  formMessage($('folder-form'), '');
+  $('folder-dialog').showModal();
+  $('folder-name').focus();
+}
+
+async function dialogTask(dialog, task) {
+  if (switching) return;
+  switching = true;
+  const controls = dialog.querySelectorAll('button, input, select');
+  controls.forEach(control => { control.disabled = true; });
+  try {
+    await task();
+    dialog.close();
+  } catch (error) {
+    formMessage(dialog.querySelector('form'), error.message);
+  } finally {
+    controls.forEach(control => { control.disabled = false; });
+    switching = false;
+  }
+}
+
+async function openFromHome(id, navigate = true) {
+  if (switching) return;
+  switching = true;
+  try {
+    const next = await api(`/api/projects/${id}`);
+    openProject(next, navigate);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    switching = false;
+  }
+}
+
+async function returnHome() {
+  if (switching || importing || exporting) return;
+  switching = true;
+  try {
+    await flushSave();
+    currentFolder = project?.folderId || null;
+    await loadHome();
+    $('editor').hidden = true;
+    pro?.paint();
+    $('home').hidden = false;
+    if (window.location.hash) window.history.pushState(null, '', window.location.pathname + window.location.search);
+    $('home-projects-heading').scrollIntoView({ block: 'nearest' });
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    switching = false;
+  }
+}
+
+// Browser history is navigation too: never add a new entry while handling Back/Forward.
+let navigationVersion = 0;
+window.addEventListener('popstate', async () => {
+  const version = ++navigationVersion;
+  while (switching || importing || exporting || document.documentElement.classList.contains('booting')) {
+    await new Promise(resolve => setTimeout(resolve, 30));
+    if (version !== navigationVersion) return;
+  }
+  if (version !== navigationVersion) return;
+  switching = true;
+  try {
+    await flushSave();
+    if (version !== navigationVersion) return;
+    const id = /^#truyen\/([^/]+)$/.exec(window.location.hash)?.[1];
+    if (id) {
+      const next = await api(`/api/projects/${id}`);
+      if (version !== navigationVersion) return;
+      openProject(next, false);
+    } else {
+      currentFolder = project?.folderId || null;
+      await loadHome();
+      if (version !== navigationVersion) return;
+      $('editor').hidden = true;
+      pro?.paint();
+      $('home').hidden = false;
+    }
+    document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
+  } catch (error) {
+    // Keep the visible document and its URL together if saving/loading fails.
+    if (version === navigationVersion) window.history.replaceState(null, '',
+      !$('editor').hidden && project ? `#truyen/${project.id}` : window.location.pathname + window.location.search);
+    toast(error.message);
+  } finally {
+    switching = false;
+  }
+});
+
+$('show-home').addEventListener('click', returnHome);
+for (const id of ['hero-create']) $(id).addEventListener('click', () => showCreate());
+for (const id of ['new-folder', 'hero-folder']) $(id).addEventListener('click', showFolder);
+$('all-projects').addEventListener('click', () => { viewingTrash = false; currentFolder = null; renderHome(); });
+$('folder-list').addEventListener('click', (event) => {
+  const id = event.target.closest('[data-folder]')?.dataset.folder;
+  if (id) { viewingTrash = false; currentFolder = id; renderHome(); }
+});
+$('home-projects').addEventListener('click', (event) => {
+  const id = event.target.closest('[data-project]')?.dataset.project;
+  if (id && viewingTrash) showProjectManagement(id, 'restore');
+  else if (id) void openFromHome(id);
+  else if (event.target.closest('[data-empty-create]')) showCreate();
+});
+$('home-layouts').addEventListener('click', (event) => {
+  const layout = event.target.closest('[data-home-layout]')?.dataset.homeLayout;
+  if (layout) showCreate(layout);
+});
+
+$('create-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const title = $('create-title').value.trim().normalize('NFC');
+  if (!title) return;
+  const folderId = $('create-folder').value || null;
+  const layout = $('create-layout').value;
+  void dialogTask($('create-dialog'), async () => {
+    openProject(await api('/api/projects', { method: 'POST', json: { title, folderId, layout } }));
+  });
+});
+
+$('folder-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const name = $('folder-name').value.trim().normalize('NFC');
+  if (!name) return;
+  void dialogTask($('folder-dialog'), async () => {
+    const folder = await api('/api/folders', { method: 'POST', json: { name } });
+    folders.push(folder);
+    currentFolder = folder.id;
+    renderHome();
+  });
+});
+
+$('folder-finder').addEventListener('click', async () => {
+  if (!currentFolder) return;
+  try { await api(`/api/folders/${currentFolder}/finder`, { method: 'POST' }); }
+  catch (error) { toast(error.message); }
+});
+
+$('projects-button').addEventListener('click', () => {
+  if (!project || switching || importing || exporting) return;
+  $('rename-title').value = project.title;
+  formMessage($('rename-form'), '');
+  $('projects-dialog').showModal();
+  $('rename-title').focus();
+});
+
+$('project-finder').addEventListener('click', async () => {
+  try { await api(projectApi() + '/finder', { method: 'POST' }); }
+  catch (error) { formMessage($('rename-form'), error.message); }
+});
+
+$('rename-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const title = $('rename-title').value.trim().normalize('NFC');
+  if (!title || !project) return;
+  if (title !== project.title) change(() => { project.title = title; });
+  $('projects-dialog').close();
+});
+
+function showExport() {
+  if (!project || exporting) return;
+  $('export-info').textContent = `${project.pages.length} trang · PNG ${WIDTH} × ${HEIGHT} px. Mỗi lần xuất sẽ tạo một thư mục mới.`;
+  $('export-confirm').hidden = false;
+  $('export-progress').hidden = true;
+  $('export-path').hidden = true;
+  $('export-copy').hidden = true;
+  $('export-finder').hidden = true;
+  $('export-dialog').showModal();
+}
+
+function png(canvas) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error('Không thể tạo ảnh PNG.'));
+    }, 'image/png');
+  });
+}
+
+async function exportPages() {
+  if (exporting || !project) return;
+  exporting = true;
+  const close = $('export-dialog').querySelector('[data-close]');
+  const progress = $('export-progress');
+  const button = $('export-confirm');
+  const path = projectApi() + '/exports';
+  let jobPath;
+  button.disabled = true;
+  close.disabled = true;
+  try {
+    await flushSave();
+    const indexes=selectedPageIndexes($('export-pages').value,project.pages.length);
+    const scale=Number($('export-scale').value),format=$('export-format').value;
+    const pages = structuredClone(indexes.map(i=>project.pages[i]));
+    const documents=[];let documentBytes=0;
+    const count = pages.length;
+    const sourceAssets = new Map(project.assets.map(asset => [asset.id, asset]));
+    await document.fonts.ready;
+    const { token } = await api(path, { method: 'POST', json: { count } });
+    jobPath = `${path}/${token}`;
+    const output = document.createElement('canvas');
+    output.width = WIDTH*scale;
+    output.height = HEIGHT*scale;
+    const outputCtx = output.getContext('2d');
+    progress.max = count;
+    progress.value = 0;
+    progress.hidden = false;
+    for (const [index, entry] of pages.entries()) {
+      $('export-info').textContent = `Đang xuất trang ${index + 1} / ${count}…`;
+      const ids = new Set(entry.items.filter(item => item.type === 'image' && !item.hidden).map(item => item.asset));
+      const originals = new Map();
+      try {
+        for (const id of ids) {
+          const asset = sourceAssets.get(id);
+          if (!asset) throw Error('Trang bị thiếu ảnh nguồn.');
+          const image = loadAssetImage(asset);
+          originals.set(id, image);
+          await image.ready;
+        }
+        drawPage(outputCtx, entry, id => originals.get(id)?.image);
+      } finally {
+        for (const { image } of originals.values()) image.src = '';
+      }
+      const blob=await png(output);
+      await api(`${jobPath}/${index + 1}`, { method: 'PUT', body: blob });
+      if(format!=='png'){const source=format==='pdf'?await new Promise(resolve=>output.toBlob(resolve,'image/jpeg',.94)):blob;if(!source)throw Error('Không tạo được ảnh xuất.');const data=new Uint8Array(await source.arrayBuffer());documentBytes+=data.length;if(documentBytes>200*1024*1024)throw Error('Tài liệu quá lớn. Chia nhỏ phạm vi trang hoặc giảm độ phân giải.');documents.push({name:`trang-${String(index+1).padStart(3,'0')}.png`,data,width:output.width,height:output.height});}
+      progress.value = index + 1;
+    }
+    if(format!=='png')await api(`${jobPath}/document/truyen.${format}`,{method:'PUT',body:format==='pdf'?rasterPdf(documents):zipStore(documents)});
+    const result = await api(jobPath, { method: 'POST' });
+    jobPath = null;
+    lastExport = result.folder;
+    $('export-info').textContent = `Đã xuất ${result.count} trang PNG${format!=='png' ? ' và tệp '+format.toUpperCase() : ''}.`;
+    $('export-path').textContent = lastExport;
+    $('export-path').hidden = false;
+    $('export-copy').hidden = false;
+    $('export-finder').hidden = !result.finder;
+    button.hidden = true;
+  } catch (error) {
+    if (jobPath) await api(jobPath, { method: 'DELETE' }).catch(() => {});
+    $('export-info').textContent = error.message;
+  } finally {
+    progress.hidden = true;
+    button.disabled = false;
+    close.disabled = false;
+    exporting = false;
+    trimImageCache();
+  }
+}
+
+$('export').addEventListener('click', showExport);
+$('export-confirm').addEventListener('click', exportPages);
+$('export-copy').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(lastExport);
+    $('export-info').textContent = 'Đã chép đường dẫn thư mục.';
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents($('export-path'));
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    $('export-info').textContent = 'Đã chọn đường dẫn. Nhấn ⌘/Ctrl+C để chép.';
+  }
+});
+$('export-finder').addEventListener('click', async () => {
+  try {
+    await api(projectApi() + '/exports/finder', { method: 'POST' });
+  } catch (error) {
+    $('export-info').textContent = error.message;
+  }
+});
+
+for (const button of document.querySelectorAll('[data-close]')) {
+  button.addEventListener('click', () => $(button.dataset.close).close());
+}
+
+$('import-dialog').addEventListener('cancel', (event) => { if (importing) event.preventDefault(); });
+$('export-dialog').addEventListener('cancel', (event) => { if (exporting) event.preventDefault(); });
+for (const id of ['create-dialog', 'folder-dialog']) {
+  $(id).addEventListener('cancel', event => { if (switching) event.preventDefault(); });
+}
+
+function normalizeText(value) {
+  if(typeof value==='string')return value.normalize('NFC');
+  if(Array.isArray(value))return value.map(normalizeText);
+  if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,v])=>[key,normalizeText(v)]));
+  return value;
+}
+async function init() {
+  await Promise.all(['Roboto','Be Vietnam Pro','Nunito','Patrick Hand','Patrick Hand SC'].map(name=>document.fonts.load(`24px "${name}"`))).catch(()=>{});
+  await document.fonts.ready;
+  initPresets();
+  try {
+    await loadHome();
+    const id = /^#truyen\/([^/]+)$/.exec(window.location.hash)?.[1];
+    if (id && libraryProjects.some(entry => entry.id === id && !entry.trashed)) await openFromHome(id, false);
+  } catch (error) {
+    $('home-projects').innerHTML = `<p class="muted">${escapeHtml(error.message)} Mở lại studio bằng tệp Mở Comic Studio.command.</p>`;
+  } finally {
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    if (project && !$('editor').hidden) { if (autoFit) fitZoom(); draw(); }
+    document.documentElement.classList.remove('booting');
+    $('boot-screen').remove();
+  }
+}
+
+void init();
+
+const contextMenu = $('context-menu');
+let menuPoint = null;
+let contextReturnFocus = null;
+
+function closeContextMenu(restoreFocus = false) {
+  contextMenu.hidden = true;
+  if (restoreFocus && contextReturnFocus?.isConnected) contextReturnFocus.focus({ preventScroll: true });
+}
+
+const quickActions = {
+  ...inspectorActions,
+  editText: () => pro?.editText(),
+  copySelection: () => pro?.command('copy'),
+  pasteSelection: () => pro?.command('paste'),
+  frameManager: () => pro?.command('frames'),
+  customSplit: () => pro?.command('split'),
+  addSpeech: () => addBubble(selectedPanel ?? 0, 'oval', menuPoint),
+  freePlacement: () => change(() => { selected().free = !selected().free; if (selected().free) selected().background = false; }),
+  addImage: () => { chooseView('assets'); $('import-files').click(); },
+  pageSettings: () => {
+    selection = null;
+    selectedPanel = null;
+    setTool('select');
+    renderInspector();
+    setPanel('properties', true);
+    inspector.querySelector('input')?.focus();
+    scheduleDraw();
+  },
+  undo: () => restore(past, future),
+  redo: () => restore(future, past)
+};
+
+function openContextMenu(clientX, clientY, point, item, frameIndex) {
+  closeContextMenu();
+  contextReturnFocus = document.activeElement;
+  menuPoint = point;
+  selection = item?.id ?? null;
+  selectedPanel = item?.panel ?? (frameIndex < 0 ? null : frameIndex);
+  setTool('select');
+  renderInspector();
+  scheduleDraw();
+  const command = (id, symbol, label, shortcut = '', disabled = false) =>
+    `<button type="button" role="menuitem" data-quick="${id}" ${disabled ? 'disabled' : ''} class="${id === 'deleteItem' ? 'danger' : ''}">${icon(symbol,16)}<span>${label}</span><kbd>${shortcut}</kbd></button>`;
+  const divider = '<div class="menu-divider" role="separator"></div>';
+  let contents;
+  if (item) {
+    contents = item.type === 'bubble' ? command('editText','type','Sửa lời thoại','↵')
+      : command('cover','fit','Phủ kín khung') + command('contain','image','Vừa toàn bộ ảnh') + command('flip','flip','Lật ngang') + command('lock', item.locked ? 'unlock' : 'lock', item.locked ? 'Mở khóa vị trí' : 'Khóa vị trí');
+    contents += divider + command('copySelection','copy','Chép đối tượng','⌘ C') + command('pasteSelection','copy','Dán vào trang','⌘ V') + command('duplicateItem','copy','Nhân bản','⌘ D') +
+      command('front','up','Đưa lên trên cùng') + command('back','down','Đưa xuống dưới cùng') +
+      command('freePlacement','panel',item.free ? 'Cắt theo khung' : 'Cho phép ra ngoài khung') +
+      divider + command('deleteItem','trash','Xóa đối tượng','⌫');
+  } else {
+    contents = command('pasteSelection','copy','Dán vào trang','⌘ V') + divider + command('addSpeech','bubble','Thêm lời thoại tại đây') +
+      (frameIndex >= 0 ? command('splitVertical','layouts','Chia khung dọc') + command('splitHorizontal','layouts','Chia khung ngang') + command('customSplit','layouts','Chia theo tỉ lệ…') + command('frameManager','layouts','Gộp / sắp xếp khung…') + divider + command('background','image','Đặt ảnh nền cho khung') : command('addImage','image','Nhập ảnh')) +
+      divider + command('editLayout','layouts','Chỉnh bố cục') + command('pageSettings','sliders','Thiết lập trang') +
+      divider + command('undo','undo','Hoàn tác','⌘ Z',!past.length) + command('redo','redo','Làm lại','⇧ ⌘ Z',!future.length);
+  }
+  contextMenu.innerHTML = `<div class="menu-heading">${item ? item.type === 'bubble' ? 'Lời thoại' : 'Ảnh' : frameIndex >= 0 ? 'Khung ' + (frameIndex + 1) : 'Trang truyện'}</div>` + contents;
+  contextMenu.hidden = false;
+  contextMenu.style.left = Math.max(8, Math.min(clientX, window.innerWidth - contextMenu.offsetWidth - 8)) + 'px';
+  contextMenu.style.top = Math.max(8, Math.min(clientY, window.innerHeight - contextMenu.offsetHeight - 8)) + 'px';
+  contextMenu.querySelector('button:not(:disabled)')?.focus({preventScroll:true});
+}
+
+onCanvas('contextmenu', event => {
+  if (!page() || pointer) return;
+  event.preventDefault();
+  const keyboard = event.clientX === 0 && event.clientY === 0;
+  const item = keyboard ? selected() : null;
+  const rect = canvas.getBoundingClientRect();
+  const point = keyboard ? {x:item ? item.x + item.w / 2 : WIDTH / 2, y:item ? item.y + item.h / 2 : HEIGHT / 2} : position(event);
+  const index = panelAt(point.x, point.y);
+  openContextMenu(keyboard ? rect.left + point.x * zoom : event.clientX,
+    keyboard ? rect.top + point.y * zoom : event.clientY, point, item || findItem(point.x, point.y, index), index);
+});
+$('layer-list').addEventListener('contextmenu', event => {
+  const id = event.target.closest('[data-layer]')?.dataset.layer;
+  const item = page()?.items.find(item => item.id === id);
+  if (!item) return;
+  event.preventDefault();
+  openContextMenu(event.clientX, event.clientY, {x:item.x,y:item.y}, item, item.panel);
+});
+contextMenu.addEventListener('click', event => {
+  const button = event.target.closest('[data-quick]');
+  if (!button || button.disabled) return;
+  closeContextMenu();
+  canvas.focus({preventScroll:true});
+  quickActions[button.dataset.quick]?.();
+});
+contextMenu.addEventListener('keydown', event => {
+  event.stopPropagation();
+  const buttons = [...contextMenu.querySelectorAll('button:not(:disabled)')];
+  const current = buttons.indexOf(document.activeElement);
+  if (['ArrowDown','ArrowUp','Home','End'].includes(event.key)) {
+    event.preventDefault();
+    const index = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 :
+      (current + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[index]?.focus();
+  } else if (event.key === 'Escape' || event.key === 'Tab') {
+    event.preventDefault();
+    closeContextMenu(true);
+  }
+});
+document.addEventListener('pointerdown', event => {
+  if (!contextMenu.contains(event.target)) closeContextMenu();
+}, true);
+window.addEventListener('resize', () => closeContextMenu());
+stage.addEventListener('scroll', () => closeContextMenu());
+window.addEventListener('blur', () => closeContextMenu());
+document.addEventListener('keydown', event => {
+  if ($('editor').hidden || !page() || pointer || document.querySelector('dialog[open]') ||
+    event.target.closest('input, textarea, select, [contenteditable]') || !contextMenu.hidden) return;
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'd' && selected()) {
+    event.preventDefault();
+    inspectorActions.duplicateItem();
+  }
+  if (event.key === 'Enter' && event.target === canvas && selected()?.type === 'bubble') {
+    event.preventDefault();
+    quickActions.editText();
+  }
+});
+
+function setPanel(side, open) {
+  const workbench = $('workbench');
+  const panel = $(side === 'library' ? 'library-panel' : 'properties-panel');
+  // Leave keyboard focus on a visible control when hiding a panel.
+  if (!open && panel.contains(document.activeElement)) $(`toggle-${side}`).focus({ preventScroll: true });
+  workbench.classList.toggle(`${side}-closed`, !open);
+  const button = $(`toggle-${side}`);
+  button.setAttribute('aria-expanded', open);
+  panel.inert = !open;
+  button.title = `${open ? 'Thu' : 'Mở'} ${side === 'library' ? 'thư viện' : 'bảng chỉnh sửa'}`;
+  button.setAttribute('aria-label', button.title);
+  try { localStorage.setItem(`comic-panel-${side}`, open ? 'open' : 'closed'); } catch {}
+}
+for (const side of ['library', 'properties']) {
+  $(`toggle-${side}`).addEventListener('click', () => setPanel(side, $(`toggle-${side}`).getAttribute('aria-expanded') !== 'true'));
+  $(`collapse-${side}`).addEventListener('click', () => {
+    setPanel(side, false);
+    $(`toggle-${side}`).focus();
+  });
+  try { setPanel(side, (localStorage.getItem(`comic-panel-${side}`) ?? (window.innerWidth <= 740 ? 'closed' : 'open')) !== 'closed'); } catch {}
+}
+
+const pageMenu = $('page-options');
+function closePageMenu(returnFocus = false) {
+  pageMenu.hidden = true;
+  $('page-options-button').setAttribute('aria-expanded', 'false');
+  if (returnFocus) $('page-options-button').focus();
+}
+$('page-options-button').addEventListener('click', () => {
+  if (!pageMenu.hidden) { closePageMenu(); return; }
+  closeContextMenu();
+  const rect = $('page-options-button').getBoundingClientRect();
+  pageMenu.hidden = false;
+  pageMenu.style.left = Math.max(8, Math.min(rect.right - pageMenu.offsetWidth, window.innerWidth - pageMenu.offsetWidth - 8)) + 'px';
+  pageMenu.style.top = rect.bottom + 6 + 'px';
+  $('page-options-button').setAttribute('aria-expanded','true');
+  pageMenu.querySelector('button:not(:disabled)')?.focus();
+});
+pageMenu.addEventListener('click', event => {
+  if (event.target.closest('button:not(:disabled)')) closePageMenu(true);
+});
+pageMenu.addEventListener('keydown', event => {
+  event.stopPropagation();
+  if (event.key === 'Escape' || event.key === 'Tab') {
+    event.preventDefault();
+    closePageMenu(true);
+  } else if (['ArrowDown','ArrowUp','Home','End'].includes(event.key)) {
+    event.preventDefault();
+    const buttons = [...pageMenu.querySelectorAll('button:not(:disabled)')];
+    const index = buttons.indexOf(document.activeElement);
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length-1 :
+      (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
+    buttons[next]?.focus();
+  }
+});
+document.addEventListener('pointerdown', event => {
+  if (!pageMenu.contains(event.target) && !event.target.closest('#page-options-button')) closePageMenu();
+}, true);
+stage.addEventListener('scroll', () => closePageMenu());
+window.addEventListener('resize', () => closePageMenu());
+
+const foldState = new Map();
+inspector.addEventListener('toggle', event => {
+  if (event.target.matches('details') && event.target.isConnected) {
+    foldState.set(event.target.querySelector('summary').textContent, event.target.open);
+  }
+}, true);
+
+$('background-file').addEventListener('change', async event => {
+  const file = event.target.files[0];
+  const request = backgroundRequest;
+  event.target.value = '';
+  backgroundRequest = null;
+  if (!file || !request) return;
+  const entry = fileEntry(file);
+  if (!entry || file.size > 24 * 1024 * 1024 || !(await checkImage(file))) {
+    toast('Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG hợp lệ, tối đa 24 MB.');
+    return;
+  }
+  if (request.projectId !== project?.id || request.pageId !== activePage) {
+    toast('Trang đã đổi. Chọn khung rồi tải lại ảnh nền.');
+    return;
+  }
+  try {
+    const id = uid();
+    const key = `${id}.${entry.extension}`;
+    await api(`${projectApi()}/assets/${key}`, { method: 'PUT', body: file });
+    if (request.projectId !== project?.id) return;
+    project.assets.push({ id, key, character:'Ảnh nền', state:entry.filename });
+    scheduleSave();
+    renderAssets();
+    if (request.pageId === activePage) {
+      await addAsset(id, request.panel, undefined, true);
+      setPanel('properties', true);
+      toast('Đã đặt ảnh nền. Kéo Độ mờ để chỉnh, mở khóa để dời ảnh.');
+    }
+  } catch (error) { toast(error.message); }
+});
+
+$('cancel-background').addEventListener('click', () => {
+  backgroundTarget = null;
+  $('background-banner').hidden = true;
+});
+
+pro=installStudio({
+ state:()=>({project,page:page(),selection,panel:selectedPanel,canvas,zoom,autoFit,pointer,tool}),stage,
+ select:id=>{selection=id;if(selected())selectedPanel=selected().panel;},
+ selectFrame: (x, y) => {
+   const index = panelAt(x, y);
+   // A click beside the selected object in its own frame clears it.
+   // An empty click in a different frame still selects that frame for editing.
+   const clickedOutsideObject = selection !== null && selectedPanel === index;
+   selection = null;
+   currentDivider = null;
+   selectedPanel = index < 0 || clickedOutsideObject ? null : index;
+ },
+ render,draw:scheduleDraw,change,capture,record,
+ restoreSnapshot:previous=>{project.pages=previous.pages;project.assets=previous.assets;project.meta=previous.meta;selection=previous.selection;selectedPanel=previous.selectedPanel;},
+ panel:setPanel,view:chooseView,focus:focusPage,zoom:zoomTo,
+ hit:(x,y)=>findItem(x,y,panelAt(x,y)),handle:(x,y)=>onHandle(selected(),x,y)||onRotationHandle(selected(),x,y),panning:()=>space||tool==='hand',
+ assets:renderAssets,toast,api,endpoint:projectApi,flush:flushSave,assetUrl,split:splitFrame,
+ drawPage:(target,p)=>drawPage(target.getContext('2d'),p,getImage)
+});
+stage.addEventListener('scroll',()=>pro.paint());
+new ResizeObserver(()=>pro.paint()).observe(stage);
+$('favorites-only').addEventListener('change',renderAssets);
+
+$('import-package').onclick=()=>$('package-file').click();
+$('package-file').addEventListener('change',async event=>{
+ const file=event.target.files[0];event.target.value='';if(!file)return;
+ try{
+ if(file.size>200*1024*1024)throw Error('Gói dự án tối đa 200 MB.');
+ const data=JSON.parse(await file.text());
+ if(data.format!=='comic-studio-1'||!Array.isArray(data.project?.pages)||!data.project.pages.length||data.project.pages.length>200||!Array.isArray(data.files)||!Array.isArray(data.project.assets))throw Error('Gói dự án không hợp lệ.');
+ const checked=[];
+ for(const a of data.project.assets){const f=data.files.find(f=>f.key===a.key);if(!f||!/^data:image\/(png|jpeg|webp|gif|svg\+xml);base64,/.test(f.data)||!/^[-a-zA-Z0-9]+\.(png|jpg|jpeg|webp|gif|svg)$/.test(a.key))throw Error('Ảnh trong gói không hợp lệ.');const blob=await (await fetch(f.data)).blob();if(blob.size>24*1024*1024||!(await checkImage(blob)))throw Error('Ảnh hỏng hoặc quá lớn.');checked.push({key:a.key,blob});}
+ for(const p of data.project.pages){if(typeof p.id!=='string'||!/^[a-zA-Z0-9-]+$/.test(p.id)||!Array.isArray(p.items)||!layouts[p.layout])throw Error('Trang trong gói không hợp lệ.');}
+ toast('Đang nhập gói thành dự án mới…');const next=await api('/api/projects',{method:'POST',json:{title:(data.project.title||'Truyện')+' · bản nhập',folderId:currentFolder,layout:'single'}});
+ for(const a of checked)await api(`/api/projects/${next.id}/assets/${a.key}`,{method:'PUT',body:a.blob});
+ next.pages=data.project.pages;next.assets=data.project.assets;next.meta=data.project.meta||{};
+ const saved=await api(`/api/projects/${next.id}`,{method:'PUT',json:next});next.updatedAt=saved.updatedAt;openProject(next);toast('Đã nhập dự án và ảnh nguồn.');
+ }catch(error){toast(error.message);}
+});
+
+$('resume-project').addEventListener('click',()=>{if($('resume-project').dataset.project)void openFromHome($('resume-project').dataset.project);});
+$('save-now').addEventListener('click',()=>flushSave().then(()=>{status('Đã lưu');toast('Tất cả thay đổi đã được lưu trên máy.');}).catch(error=>toast(error.message)));
+document.addEventListener('keydown',event=>{if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='s'&&!$('editor').hidden){event.preventDefault();void flushSave().then(()=>toast('Tất cả thay đổi đã được lưu trên máy.')).catch(error=>toast(error.message));}},true);
+
+// Dashboard actions are available by right click, keyboard, or the visible ⋯ button.
+let managedProject = null;
+let manageAction = null;
+let projectMenuOrigin = null;
+const projectMenu = $('project-menu');
+function closeProjectMenu(focus = false) {
+  projectMenu.hidden = true;
+  if (focus && projectMenuOrigin?.isConnected) projectMenuOrigin.focus();
+}
+function showProjectMenu(id, x, y, origin) {
+  const entry = libraryProjects.find(entry => entry.id === id);
+  if (!entry) return;
+  projectMenuOrigin = origin;
+  projectMenu.dataset.project = id;
+  const actions = entry.trashed ? [['restore','Khôi phục dự án']] : [['open','Mở dự án'],['rename','Đổi tên…'],['move','Chuyển thư mục…'],['finder','Mở trong Finder'],['trash','Xóa dự án…']];
+  projectMenu.innerHTML = actions.map(([action,label]) => `<button type="button" role="menuitem" data-project-action="${action}" class="${action==='trash'?'danger':''}">${label}</button>`).join('');
+  projectMenu.hidden = false;
+  projectMenu.style.left = `${Math.max(8,Math.min(x,innerWidth-projectMenu.offsetWidth-8))}px`;
+  projectMenu.style.top = `${Math.max(8,Math.min(y,innerHeight-projectMenu.offsetHeight-8))}px`;
+  projectMenu.querySelector('button').focus();
+}
+function showProjectManagement(id, action) {
+  managedProject = libraryProjects.find(entry => entry.id === id);
+  if (!managedProject) return;
+  manageAction = action;
+  $('manage-project-heading').textContent = {rename:'Đổi tên truyện',move:'Chuyển thư mục',trash:'Xóa dự án?',restore:'Khôi phục dự án'}[action];
+  $('manage-project-description').textContent = action==='trash' ? `“${managedProject.title}” sẽ vào Thùng rác. Bạn có thể khôi phục; ảnh nguồn và trang truyện vẫn được giữ.` : `Dự án: ${managedProject.title}`;
+  $('manage-name-label').hidden = action!=='rename';
+  $('manage-folder-label').hidden = action!=='move';
+  $('manage-project-name').value = managedProject.title;
+  $('manage-project-name').required = action==='rename';
+  $('manage-project-folder').innerHTML = '<option value="">Thư mục gốc</option>'+folders.map(folder=>`<option value="${folder.id}">${escapeHtml(folder.name)}</option>`).join('');
+  $('manage-project-folder').value = managedProject.folderId || '';
+  $('manage-project-submit').textContent = {rename:'Lưu tên',move:'Chuyển thư mục',trash:'Chuyển vào Thùng rác',restore:'Khôi phục'}[action];
+  formMessage($('manage-project-form'),'');
+  $('manage-project-dialog').showModal();
+  if(action==='rename')$('manage-project-name').focus();
+}
+$('trash-projects').addEventListener('click',()=>{viewingTrash=true;currentFolder=null;renderHome();});
+$('home-projects').addEventListener('contextmenu',event=>{
+  const card=event.target.closest('.project-card');if(!card)return;
+  event.preventDefault();showProjectMenu(card.querySelector('[data-project]').dataset.project,event.clientX,event.clientY,card.querySelector('[data-project]'));
+});
+$('home-projects').addEventListener('click',event=>{
+  const button=event.target.closest('[data-project-menu]');if(!button)return;
+  const box=button.getBoundingClientRect();showProjectMenu(button.dataset.projectMenu,box.right,box.bottom,button);
+});
+$('home-projects').addEventListener('keydown',event=>{
+  if(event.key!=='ContextMenu'&&!(event.shiftKey&&event.key==='F10'))return;
+  const card=event.target.closest('.project-card');if(!card)return;
+  event.preventDefault();const box=card.getBoundingClientRect();showProjectMenu(card.querySelector('[data-project]').dataset.project,box.x+20,box.y+20,event.target);
+});
+projectMenu.addEventListener('click',async event=>{
+  const action=event.target.closest('[data-project-action]')?.dataset.projectAction;
+  if(!action)return;const id=projectMenu.dataset.project;closeProjectMenu();
+  if(action==='open')return void openFromHome(id);
+  if(action==='finder'){try{await api(`/api/projects/${id}/finder`,{method:'POST'});}catch(error){toast(error.message);}return;}
+  showProjectManagement(id,action);
+});
+projectMenu.addEventListener('keydown',event=>{
+  const buttons=[...projectMenu.querySelectorAll('button')];let index=buttons.indexOf(document.activeElement);
+  if(event.key==='Escape'){event.preventDefault();closeProjectMenu(true);}
+  if(['ArrowDown','ArrowUp','Home','End'].includes(event.key)){event.preventDefault();index=event.key==='Home'?0:event.key==='End'?buttons.length-1:(index+(event.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length;buttons[index].focus();}
+  if(event.key==='Tab')closeProjectMenu();
+});
+document.addEventListener('pointerdown',event=>{if(!projectMenu.contains(event.target))closeProjectMenu();});
+window.addEventListener('resize',()=>closeProjectMenu());
+document.addEventListener('scroll',()=>closeProjectMenu(),true);
+$('manage-project-form').addEventListener('submit',event=>{
+  event.preventDefault();void dialogTask($('manage-project-dialog'),async()=>{
+    await flushSave();
+    await api(`/api/projects/${managedProject.id}/manage`,{method:'POST',json:{action:manageAction,updatedAt:managedProject.updatedAt,title:$('manage-project-name').value.trim().normalize('NFC'),folderId:$('manage-project-folder').value||null}});
+    if(project?.id===managedProject.id){project=null;images.clear();}
+    await loadHome();toast(manageAction==='trash'?'Đã chuyển vào Thùng rác. Có thể khôi phục từ thanh bên.':'Đã cập nhật dự án.');
+  });
+});

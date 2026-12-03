@@ -1,0 +1,5 @@
+/data/
+/exports/
+.DS_Store
+
+/target/

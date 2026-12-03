@@ -1,0 +1,1109 @@
+use std::{
+    collections::{HashMap, HashSet},
+    env, io,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    Router,
+    body::{Body, Bytes, to_bytes},
+    extract::{Request, State},
+    http::{Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use chrono::{Local, Utc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::{
+    fs,
+    net::TcpListener,
+    sync::{Mutex, RwLock, Semaphore},
+};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+use uuid::Uuid;
+
+const JSON_LIMIT: usize = 8 * 1024 * 1024;
+const IMAGE_LIMIT: usize = 24 * 1024 * 1024;
+const APP_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'";
+const ASSET_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Debug)]
+struct Failure(StatusCode, String);
+
+impl Failure {
+    fn bad(message: &str) -> Self {
+        Self(StatusCode::BAD_REQUEST, message.into())
+    }
+    fn missing() -> Self {
+        Self(StatusCode::NOT_FOUND, "Không tìm thấy.".into())
+    }
+    fn conflict(message: &str) -> Self {
+        Self(StatusCode::CONFLICT, message.into())
+    }
+    fn internal(error: impl std::fmt::Display) -> Self {
+        eprintln!("{error}");
+        Self(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Không thể hoàn tất thao tác trên ổ đĩa.".into(),
+        )
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::NotFound {
+            Self::missing()
+        } else {
+            Self::internal(error)
+        }
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        reply(self.0, json!({"error": self.1}))
+    }
+}
+
+fn reply(status: StatusCode, payload: Value) -> Response {
+    (
+        status,
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(payload),
+    )
+        .into_response()
+}
+
+fn ok(payload: Value) -> Response {
+    reply(StatusCode::OK, payload)
+}
+fn created(payload: Value) -> Response {
+    reply(StatusCode::CREATED, payload)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Project {
+    id: Uuid,
+    title: String,
+    pages: Vec<Value>,
+    assets: Vec<Value>,
+    updated_at: String,
+    #[serde(default)]
+    meta: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    export_folder: Option<String>,
+    #[serde(default)]
+    trashed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder_id: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateProject {
+    title: Option<String>,
+    folder_id: Option<Uuid>,
+    layout: Option<String>,
+}
+#[derive(Deserialize)]
+struct SaveProject {
+    #[serde(rename = "updatedAt")]
+    updated_at: Option<String>,
+    #[serde(default)]
+    meta: Value,
+    title: Option<String>,
+    pages: Vec<Value>,
+    assets: Vec<Value>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Folder {
+    id: Uuid,
+    name: String,
+}
+
+struct Catalog {
+    projects: HashMap<Uuid, PathBuf>,
+    folders: HashMap<Uuid, (PathBuf, Folder)>,
+}
+
+struct Studio {
+    data: PathBuf,
+    exports: PathBuf,
+    port: u16,
+    catalog: RwLock<Catalog>,
+    writes: Mutex<()>,
+    preview_slots: Semaphore,
+    jobs: Mutex<HashMap<Uuid, Arc<Mutex<ExportJob>>>>,
+    recent_exports: Mutex<HashMap<Uuid, PathBuf>>,
+}
+
+struct ExportJob {
+    project: Uuid,
+    count: usize,
+    written: HashSet<usize>,
+    staging: PathBuf,
+    output: PathBuf,
+    started: Instant,
+    closed: bool,
+}
+
+async fn load<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    serde_json::from_slice(&fs::read(path).await?).map_err(Failure::internal)
+}
+
+async fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", Uuid::new_v4()));
+    let bytes = serde_json::to_vec_pretty(value).map_err(Failure::internal)?;
+    let result = async {
+        fs::write(&temp, bytes).await?;
+        fs::rename(&temp, path).await
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(temp).await;
+    }
+    Ok(result?)
+}
+
+fn title(input: Option<String>, fallback: &str) -> String {
+    let text: String = input.unwrap_or_default().trim().chars().take(100).collect();
+    if text.is_empty() {
+        fallback.into()
+    } else {
+        text
+    }
+}
+
+fn folder_name(text: &str, id: Uuid) -> String {
+    let normalized: String = text
+        .to_lowercase()
+        .replace('đ', "d")
+        .nfd()
+        .filter(|&c| !is_combining_mark(c))
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect();
+    let slug: String = normalized
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join("-")
+        .chars()
+        .take(65)
+        .collect();
+    let short = id.simple().to_string();
+    let prefix = if slug.is_empty() {
+        "comic"
+    } else {
+        slug.trim_end_matches('-')
+    };
+    format!("{prefix}-{}", &short[..8])
+}
+
+async fn scan_projects(path: &Path, into: &mut HashMap<Uuid, PathBuf>) -> io::Result<()> {
+    let mut entries = fs::read_dir(path).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if !entry.file_type().await?.is_dir() {
+            continue;
+        }
+        if let Ok(id) = entry.file_name().to_string_lossy().parse::<Uuid>() {
+            if fs::metadata(entry.path().join("project.json"))
+                .await
+                .is_ok()
+            {
+                into.insert(id, entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn catalog_at(root: &Path) -> io::Result<Catalog> {
+    let folders_root = root.join("folders");
+    fs::create_dir_all(&folders_root).await?;
+    let mut catalog = Catalog {
+        projects: HashMap::new(),
+        folders: HashMap::new(),
+    };
+    scan_projects(root, &mut catalog.projects).await?;
+    let mut entries = fs::read_dir(folders_root).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if !entry.file_type().await?.is_dir() {
+            continue;
+        }
+        if let Ok(folder) = load::<Folder>(&path.join("folder.json")).await {
+            scan_projects(&path, &mut catalog.projects).await?;
+            catalog.folders.insert(folder.id, (path, folder));
+        }
+    }
+    Ok(catalog)
+}
+
+async fn read_body(body: Body, limit: usize) -> Result<Bytes> {
+    to_bytes(body, limit).await.map_err(|_| {
+        Failure(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Tệp quá lớn hoặc bị gián đoạn.".into(),
+        )
+    })
+}
+
+async fn decode<T: DeserializeOwned>(body: Body) -> Result<T> {
+    serde_json::from_slice(&read_body(body, JSON_LIMIT).await?)
+        .map_err(|_| Failure::bad("Dữ liệu gửi lên không hợp lệ."))
+}
+
+fn uuid(text: &str) -> Result<Uuid> {
+    Uuid::parse_str(text).map_err(|_| Failure::missing())
+}
+
+fn encode(payload: impl Serialize) -> Result<Value> {
+    serde_json::to_value(payload).map_err(Failure::internal)
+}
+
+fn file_response(bytes: impl Into<Body>, content_type: &'static str, asset: bool) -> Response {
+    let (cache, csp) = if asset {
+        ("private, max-age=31536000, immutable", ASSET_CSP)
+    } else {
+        ("no-cache", APP_CSP)
+    };
+    (
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, cache),
+            (header::CONTENT_SECURITY_POLICY, csp),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes.into(),
+    )
+        .into_response()
+}
+
+fn static_file(path: &str) -> Option<Response> {
+    let (bytes, kind): (&'static [u8], &str) = match path {
+        "/" => (
+            include_bytes!("../public/index.html"),
+            "text/html; charset=utf-8",
+        ),
+        "/style.css" => (
+            include_bytes!("../public/style.css"),
+            "text/css; charset=utf-8",
+        ),
+        "/app.js" => (
+            include_bytes!("../public/app.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "/fonts/BeVietnamPro.ttf" => (
+            include_bytes!("../public/fonts/BeVietnamPro.ttf"),
+            "font/ttf",
+        ),
+        "/fonts/Roboto.ttf" => (include_bytes!("../public/fonts/Roboto.ttf"), "font/ttf"),
+        "/fonts/PatrickHandSC.ttf" => (
+            include_bytes!("../public/fonts/PatrickHandSC.ttf"),
+            "font/ttf",
+        ),
+        "/fonts/Nunito.ttf" => (include_bytes!("../public/fonts/Nunito.ttf"), "font/ttf"),
+        "/fonts/PatrickHand.ttf" => (
+            include_bytes!("../public/fonts/PatrickHand.ttf"),
+            "font/ttf",
+        ),
+        "/studio.js" => (
+            include_bytes!("../public/studio.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "/exports.js" => (
+            include_bytes!("../public/exports.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "/drawing.js" => (
+            include_bytes!("../public/drawing.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "/geometry.js" => (
+            include_bytes!("../public/geometry.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "/icons.js" => (
+            include_bytes!("../public/icons.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        _ => return None,
+    };
+    Some(file_response(bytes, kind, false))
+}
+
+async fn open_finder(path: PathBuf) -> Result<Response> {
+    if !cfg!(target_os = "macos") {
+        return Err(Failure::missing());
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("/usr/bin/open")
+            .arg(path)
+            .status()
+    })
+    .await
+    .map_err(Failure::internal)??;
+    if !result.success() {
+        return Err(Failure::internal("Finder rejected the path"));
+    }
+    Ok(ok(json!({})))
+}
+
+async fn list_projects(studio: &Studio) -> Result<Response> {
+    let paths: Vec<_> = studio
+        .catalog
+        .read()
+        .await
+        .projects
+        .values()
+        .cloned()
+        .collect();
+    let mut projects = Vec::new();
+    for path in paths {
+        let project: Project = load(&path.join("project.json")).await?;
+        projects.push(json!({
+            "id": project.id, "title": project.title, "pages": project.pages.len(),
+            "updatedAt": project.updated_at, "folderId": project.folder_id, "trashed": project.trashed,
+            "completedPages": project.pages.iter().filter(|p|p.get("status").and_then(Value::as_str)==Some("done")).count(),
+            "layout": project.pages.first().and_then(|page| page.get("layout")).and_then(Value::as_str).unwrap_or("classic")
+        }));
+    }
+    projects.sort_by(|a, b| b["updatedAt"].as_str().cmp(&a["updatedAt"].as_str()));
+    Ok(ok(json!(projects)))
+}
+
+async fn create_project(studio: &Studio, body: Body) -> Result<Response> {
+    let input: CreateProject = decode(body).await?;
+    let id = Uuid::new_v4();
+    let parent = match input.folder_id {
+        Some(folder) => studio
+            .catalog
+            .read()
+            .await
+            .folders
+            .get(&folder)
+            .map(|(path, _)| path.clone())
+            .ok_or_else(Failure::missing)?,
+        None => studio.data.clone(),
+    };
+    let layout = input
+        .layout
+        .as_deref()
+        .filter(|layout| {
+            [
+                "classic", "splash", "duo", "columns", "strips", "grid", "six", "left", "diagonal",
+            ]
+            .contains(layout)
+        })
+        .unwrap_or("classic");
+    let name = title(input.title, "Truyện chưa đặt tên");
+    let path_name = parent.join(id.to_string());
+    let project = Project {
+        id,
+        export_folder: Some(folder_name(&name, id)),
+        trashed: false,
+        title: name,
+        folder_id: input.folder_id,
+        updated_at: Utc::now().to_rfc3339(),
+        pages: vec![json!({"id":Uuid::new_v4(),"layout":layout,"panels":[],"items":[]})],
+        assets: vec![],
+        meta: json!({}),
+    };
+    fs::create_dir_all(path_name.join("assets")).await?;
+    save(&path_name.join("project.json"), &project).await?;
+    studio.catalog.write().await.projects.insert(id, path_name);
+    Ok(created(encode(project)?))
+}
+
+async fn snapshot(path: &std::path::Path, project: &Project, force: bool) -> Result<()> {
+    let folder = path.join("history");
+    fs::create_dir_all(&folder).await?;
+    let mut dir = fs::read_dir(&folder).await?;
+    let mut latest = 0i64;
+    while let Some(entry) = dir.next_entry().await? {
+        if let Some(stem) = entry.path().file_stem().and_then(|s| s.to_str()) {
+            latest = latest.max(stem.parse::<i64>().unwrap_or(0));
+        }
+    }
+    let now = Utc::now().timestamp_millis();
+    if force || now - latest > 300_000 {
+        save(&folder.join(format!("{now}.json")), project).await?;
+    }
+    Ok(())
+}
+
+fn preview_tool(name: &str) -> Option<PathBuf> {
+    // Finder-launched apps may not inherit the Homebrew paths from the shell.
+    env::var_os("PATH")
+        .into_iter()
+        .flat_map(|path| env::split_paths(&path).collect::<Vec<_>>())
+        .chain([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ])
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+// APNG announces animation before the first image-data chunk.
+fn is_animated_png(path: &Path) -> io::Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut prefix = [0u8; 8];
+    file.read_exact(&mut prefix)?;
+    if prefix != PNG {
+        return Err(io::Error::other("Invalid PNG signature"));
+    }
+    let mut chunk = [0u8; 8];
+    loop {
+        file.read_exact(&mut chunk)?;
+        match &chunk[4..] {
+            b"acTL" => return Ok(true),
+            b"IDAT" | b"IEND" => return Ok(false),
+            _ => {
+                let size = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                file.seek(SeekFrom::Current(i64::from(size) + 4))?;
+            }
+        }
+    }
+}
+
+fn render_asset_preview(source: &Path, target: &Path, size: u32) -> io::Result<()> {
+    let ffmpeg = preview_tool("ffmpeg")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "FFmpeg unavailable"))?;
+    let filter = format!(
+        "scale=w='min(iw,{size})':h='min(ih,{size})':force_original_aspect_ratio=decrease:flags=bicubic"
+    );
+    let demuxer = if source.extension().and_then(|ext| ext.to_str()) == Some("png") {
+        if is_animated_png(source)? {
+            return Err(io::Error::other("Keep animated PNG original"));
+        }
+        "png_pipe"
+    } else {
+        "jpeg_pipe"
+    };
+    let mut resize = Command::new(ffmpeg);
+    resize
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-filter_threads",
+            "1",
+            "-max_pixels",
+            "100000000",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            demuxer,
+            "-i",
+        ])
+        .arg(source)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            &filter,
+            "-c:v",
+            "png",
+            "-threads",
+            "1",
+            "-compression_level",
+            "2",
+            "-update",
+            "1",
+            "-f",
+            "image2",
+        ])
+        .arg(target);
+    run_preview_tool(&mut resize)?;
+
+    // Some FFmpeg builds lack libwebp. Use cwebp when available and keep PNG as a fallback.
+    if let Some(cwebp) = preview_tool("cwebp") {
+        let webp = target.with_extension("webp");
+        if run_preview_tool(
+            Command::new(cwebp)
+                .args(["-quiet", "-q", "86", "-m", "2"])
+                .arg(target)
+                .arg("-o")
+                .arg(&webp),
+        )
+        .is_ok()
+            && std::fs::metadata(&webp)?.len() < std::fs::metadata(target)?.len()
+        {
+            let _ = std::fs::rename(&webp, target);
+        }
+        let _ = std::fs::remove_file(&webp);
+    }
+    Ok(())
+}
+
+fn run_preview_tool(command: &mut Command) -> io::Result<()> {
+    let mut child = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other("Could not create preview"))
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Preview timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn preview_response(bytes: Vec<u8>) -> Response {
+    let content_type = if bytes.starts_with(PNG) {
+        "image/png"
+    } else {
+        "image/webp"
+    };
+    file_response(bytes, content_type, true)
+}
+
+async fn asset_preview(
+    studio: &Studio,
+    project: Uuid,
+    path: &Path,
+    key: &str,
+    size: u32,
+) -> Result<Response> {
+    let (name, extension) = key.split_once('.').ok_or_else(Failure::missing)?;
+    uuid(name)?;
+    let original = || {
+        (
+            StatusCode::TEMPORARY_REDIRECT,
+            [
+                (
+                    header::LOCATION,
+                    format!("/api/projects/{project}/assets/{key}"),
+                ),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+            ],
+        )
+            .into_response()
+    };
+    // Leave animated GIF/WebP and vector SVG on their original decoding paths.
+    if !matches!(extension, "png" | "jpeg") {
+        return if matches!(extension, "gif" | "webp" | "svg") {
+            Ok(original())
+        } else {
+            Err(Failure::missing())
+        };
+    }
+    let source = path.join("assets").join(key);
+    fs::metadata(&source).await?;
+    let cache = path.join(".previews");
+    let target = cache.join(format!("{key}-{size}-v2.preview"));
+    if let Ok(bytes) = fs::read(&target).await {
+        return Ok(preview_response(bytes));
+    }
+
+    let _permit = studio
+        .preview_slots
+        .acquire()
+        .await
+        .map_err(Failure::internal)?;
+    if let Ok(bytes) = fs::read(&target).await {
+        return Ok(preview_response(bytes));
+    }
+    if fs::create_dir_all(&cache).await.is_err() {
+        return Ok(original());
+    }
+    let temp = cache.join(format!("{}.png", Uuid::new_v4()));
+    let work_file = temp.clone();
+    if !matches!(
+        tokio::task::spawn_blocking(move || render_asset_preview(&source, &work_file, size)).await,
+        Ok(Ok(()))
+    ) {
+        let _ = fs::remove_file(&temp).await;
+        return Ok(original());
+    }
+    let result = fs::read(&temp).await;
+    if result.is_ok() {
+        let _ = fs::rename(&temp, &target).await;
+    }
+    let _ = fs::remove_file(&temp).await;
+    Ok(match result {
+        Ok(bytes) => preview_response(bytes),
+        Err(_) => original(),
+    })
+}
+
+async fn project_request(
+    studio: &Studio,
+    id: Uuid,
+    method: Method,
+    rest: &[&str],
+    body: Body,
+) -> Result<Response> {
+    let _write_guard = if method != Method::GET {
+        Some(studio.writes.lock().await)
+    } else {
+        None
+    };
+    let path = studio
+        .catalog
+        .read()
+        .await
+        .projects
+        .get(&id)
+        .cloned()
+        .ok_or_else(Failure::missing)?;
+    let file = path.join("project.json");
+    match (method, rest) {
+        (Method::POST, ["manage"]) => {
+            let input: Value = decode(body).await?;
+            let mut project: Project = load(&file).await?;
+            if input["updatedAt"].as_str() != Some(project.updated_at.as_str()) {
+                return Err(Failure::conflict(
+                    "Dự án đã thay đổi. Tải lại dashboard rồi thử lại.",
+                ));
+            }
+            match input["action"].as_str() {
+                Some("trash") => project.trashed = true,
+                Some("restore") => project.trashed = false,
+                Some("rename") => {
+                    let name = input["title"].as_str().unwrap_or("").trim();
+                    if name.is_empty() {
+                        return Err(Failure::bad("Nhập tên truyện."));
+                    }
+                    project.title = title(Some(name.to_owned()), "Truyện chưa đặt tên");
+                }
+                Some("move") => {
+                    let folder = input["folderId"].as_str().map(uuid).transpose()?;
+                    let parent = match folder {
+                        Some(folder) => studio
+                            .catalog
+                            .read()
+                            .await
+                            .folders
+                            .get(&folder)
+                            .map(|(path, _)| path.clone())
+                            .ok_or_else(Failure::missing)?,
+                        None => studio.data.clone(),
+                    };
+                    let target = parent.join(id.to_string());
+                    project.folder_id = folder;
+                    project.updated_at = Utc::now().to_rfc3339();
+                    if target != path {
+                        fs::rename(&path, &target).await?;
+                    }
+                    studio
+                        .catalog
+                        .write()
+                        .await
+                        .projects
+                        .insert(id, target.clone());
+                    save(&target.join("project.json"), &project).await?;
+                    return Ok(ok(json!({})));
+                }
+                _ => return Err(Failure::bad("Thao tác không hợp lệ.")),
+            }
+            project.updated_at = Utc::now().to_rfc3339();
+            save(&file, &project).await?;
+            Ok(ok(json!({})))
+        }
+        (Method::GET, []) => {
+            let project: Project = load(&file).await?;
+            if project.trashed {
+                return Err(Failure::bad(
+                    "Truyện đang ở thùng rác. Khôi phục từ dashboard để mở lại.",
+                ));
+            }
+            Ok(ok(encode(project)?))
+        }
+        (Method::PUT, []) => {
+            let input: SaveProject = decode(body).await?;
+            if input.pages.is_empty()
+                || input.pages.len() > 200
+                || input.pages.iter().any(|page| {
+                    page.get("items").and_then(Value::as_array).is_none()
+                        || page
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|s| Uuid::parse_str(s).ok())
+                            .is_none()
+                })
+            {
+                return Err(Failure::bad("Dự án cần có từ 1 đến 200 trang hợp lệ."));
+            }
+            let mut project: Project = load(&file).await?;
+            if input
+                .updated_at
+                .as_ref()
+                .is_some_and(|version| version != &project.updated_at)
+            {
+                return Err(Failure::conflict(
+                    "Dự án đã được lưu ở tab khác. Bản nháp đang được giữ trên trình duyệt; mở lại dự án trước khi khôi phục.",
+                ));
+            }
+            if project.export_folder.is_none() {
+                project.export_folder = Some(folder_name(&project.title, id));
+            }
+            snapshot(&path, &project, false).await?;
+            project.meta = input.meta;
+            project.title = title(input.title, "Truyện chưa đặt tên");
+            project.assets = input.assets;
+            project.pages = input.pages;
+            project.updated_at = Utc::now().to_rfc3339();
+            save(&file, &project).await?;
+            Ok(ok(json!({"updatedAt":project.updated_at})))
+        }
+        (Method::GET, ["history"]) => {
+            let mut versions = Vec::new();
+            if let Ok(mut dir) = fs::read_dir(path.join("history")).await {
+                while let Some(entry) = dir.next_entry().await? {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if name.ends_with(".json") {
+                            versions.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            versions.sort();
+            versions.reverse();
+            Ok(ok(json!(versions)))
+        }
+        (Method::POST, ["history"]) => {
+            snapshot(&path, &load::<Project>(&file).await?, true).await?;
+            Ok(ok(json!({})))
+        }
+        (Method::GET, ["history", version]) => {
+            let stem = version.strip_suffix(".json").ok_or_else(Failure::missing)?;
+            stem.parse::<i64>().map_err(|_| Failure::missing())?;
+            Ok(ok(encode(
+                load::<Project>(&path.join("history").join(version)).await?,
+            )?))
+        }
+        (Method::POST, ["finder"]) => open_finder(path).await,
+        (Method::GET, ["assets", key, "preview"]) => {
+            asset_preview(studio, id, &path, key, 1200).await
+        }
+        (Method::GET, ["assets", key, "thumb"]) => asset_preview(studio, id, &path, key, 240).await,
+        (method @ (Method::GET | Method::PUT), ["assets", key]) => {
+            let (name, ext) = key.split_once('.').ok_or_else(Failure::missing)?;
+            uuid(name)?;
+            let kind = match ext {
+                "png" => "image/png",
+                "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                "svg" => "image/svg+xml",
+                _ => return Err(Failure::bad("Định dạng ảnh không hỗ trợ.")),
+            };
+            let file = path.join("assets").join(key);
+            if method == Method::GET {
+                return Ok(file_response(fs::read(file).await?, kind, true));
+            }
+            let bytes = read_body(body, IMAGE_LIMIT).await?;
+            if bytes.is_empty() {
+                return Err(Failure::bad("Ảnh trống."));
+            }
+            let temp = file.with_extension(format!("{ext}.{}.tmp", Uuid::new_v4()));
+            let result = async {
+                fs::write(&temp, bytes).await?;
+                fs::hard_link(&temp, &file).await
+            }
+            .await;
+            let _ = fs::remove_file(&temp).await;
+            if let Err(error) = result {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    return Err(Failure::conflict("Ảnh này đã được lưu."));
+                }
+                return Err(error.into());
+            }
+            Ok(created(json!({"key":key})))
+        }
+        (Method::POST, ["exports"]) => begin_export(studio, load(&file).await?, body).await,
+        (Method::POST, ["exports", "finder"]) => {
+            let output = studio
+                .recent_exports
+                .lock()
+                .await
+                .get(&id)
+                .cloned()
+                .ok_or_else(Failure::missing)?;
+            open_finder(output).await
+        }
+        (method, ["exports", token, tail @ ..]) => {
+            export_request(studio, id, uuid(token)?, method, tail, body).await
+        }
+        _ => Err(Failure::missing()),
+    }
+}
+
+async fn begin_export(studio: &Studio, project: Project, body: Body) -> Result<Response> {
+    let input: Value = decode(body).await?;
+    let count = input["count"]
+        .as_u64()
+        .filter(|n| (1..=200).contains(n))
+        .ok_or_else(|| Failure::bad("Số trang xuất không hợp lệ."))? as usize;
+    let token = Uuid::new_v4();
+    let name = project
+        .export_folder
+        .as_deref()
+        .filter(|name| {
+            name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !name.is_empty()
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| folder_name(&project.title, project.id));
+    let parent = studio.exports.join(name);
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let job = ExportJob {
+        project: project.id,
+        count,
+        written: HashSet::new(),
+        staging: parent.join(format!(".tmp-{token}")),
+        output: parent.join(format!("{stamp}-{}", &token.simple().to_string()[..6])),
+        started: Instant::now(),
+        closed: false,
+    };
+    fs::create_dir_all(&job.staging).await?;
+    let mut jobs = studio.jobs.lock().await;
+    jobs.retain(|_, entry| {
+        if let Ok(entry) = entry.try_lock() {
+            if entry.started.elapsed() > Duration::from_secs(1800) {
+                let path = entry.staging.clone();
+                tokio::spawn(async move {
+                    let _ = fs::remove_dir_all(path).await;
+                });
+                return false;
+            }
+        }
+        true
+    });
+    jobs.insert(token, Arc::new(Mutex::new(job)));
+    Ok(created(json!({"token":token})))
+}
+
+async fn export_request(
+    studio: &Studio,
+    id: Uuid,
+    token: Uuid,
+    method: Method,
+    rest: &[&str],
+    body: Body,
+) -> Result<Response> {
+    let job = studio
+        .jobs
+        .lock()
+        .await
+        .get(&token)
+        .cloned()
+        .ok_or_else(Failure::missing)?;
+    let mut job = job.lock().await;
+    if job.closed || job.project != id {
+        return Err(Failure::missing());
+    }
+    match (method, rest) {
+        (Method::PUT, ["document", name]) => {
+            let valid = matches!(*name, "truyen.pdf" | "truyen.cbz");
+            if !valid {
+                return Err(Failure::missing());
+            }
+            let bytes = read_body(body, 256 * 1024 * 1024).await?;
+            fs::write(job.staging.join(name), bytes).await?;
+            Ok(ok(json!({})))
+        }
+        (Method::PUT, [index]) => {
+            let index: usize = index
+                .parse()
+                .ok()
+                .filter(|i| (1..=job.count).contains(i))
+                .ok_or_else(|| Failure::bad("Số thứ tự trang không hợp lệ."))?;
+            if job.written.contains(&index) {
+                return Err(Failure::conflict("Trang này đã được gửi."));
+            }
+            let bytes = read_body(body, IMAGE_LIMIT).await?;
+            if !bytes.starts_with(PNG) {
+                return Err(Failure::bad("Trang xuất phải là ảnh PNG."));
+            }
+            fs::write(job.staging.join(format!("trang-{index:03}.png")), bytes).await?;
+            job.written.insert(index);
+            Ok(ok(json!({"index":index})))
+        }
+        (Method::POST, []) => {
+            if job.written.len() != job.count {
+                return Err(Failure::conflict("Chưa ghi đủ trang."));
+            }
+            fs::rename(&job.staging, &job.output).await?;
+            job.closed = true;
+            studio.jobs.lock().await.remove(&token);
+            studio
+                .recent_exports
+                .lock()
+                .await
+                .insert(id, job.output.clone());
+            Ok(ok(
+                json!({"folder":job.output, "count":job.count, "finder":cfg!(target_os="macos")}),
+            ))
+        }
+        (Method::DELETE, []) => {
+            fs::remove_dir_all(&job.staging).await?;
+            job.closed = true;
+            studio.jobs.lock().await.remove(&token);
+            Ok(ok(json!({})))
+        }
+        _ => Err(Failure::missing()),
+    }
+}
+
+async fn route(State(studio): State<Arc<Studio>>, request: Request) -> Result<Response> {
+    let authority = format!("127.0.0.1:{}", studio.port);
+    let localhost = format!("localhost:{}", studio.port);
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    if host != Some(&authority) && host != Some(&localhost) {
+        return Err(Failure(
+            StatusCode::FORBIDDEN,
+            "Chỉ có thể mở Comic Studio trên máy này.".into(),
+        ));
+    }
+    if request.method() != Method::GET {
+        let origin = request
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok());
+        if request
+            .headers()
+            .get("x-comic-studio")
+            .is_none_or(|value| value != "1")
+            || origin.is_some_and(|value| {
+                value != format!("http://{authority}") && value != format!("http://{localhost}")
+            })
+        {
+            return Err(Failure(
+                StatusCode::FORBIDDEN,
+                "Yêu cầu không được phép.".into(),
+            ));
+        }
+    }
+    let (parts, body) = request.into_parts();
+    let path = parts.uri.path();
+    if parts.method == Method::GET {
+        if let Some(file) = static_file(path) {
+            return Ok(file);
+        }
+    }
+    let path: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    match (parts.method, path.as_slice()) {
+        (Method::GET, ["api", "runtime"]) => Ok(ok(
+            json!({"engine":"rust","version":env!("CARGO_PKG_VERSION")}),
+        )),
+        (Method::GET, ["api", "projects"]) => list_projects(&studio).await,
+        (Method::POST, ["api", "projects"]) => create_project(&studio, body).await,
+        (method, ["api", "projects", id, rest @ ..]) => {
+            project_request(&studio, uuid(id)?, method, rest, body).await
+        }
+        (Method::GET, ["api", "folders"]) => {
+            let mut folders: Vec<_> = studio
+                .catalog
+                .read()
+                .await
+                .folders
+                .values()
+                .map(|(_, folder)| folder.clone())
+                .collect();
+            folders.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(ok(encode(folders)?))
+        }
+        (Method::POST, ["api", "folders"]) => {
+            let input: Value = decode(body).await?;
+            let name = title(input["name"].as_str().map(str::to_owned), "");
+            if name.is_empty() {
+                return Err(Failure::bad("Nhập tên thư mục."));
+            }
+            let id = Uuid::new_v4();
+            let folder = Folder { id, name };
+            let path = studio
+                .data
+                .join("folders")
+                .join(folder_name(&folder.name, id));
+            fs::create_dir(&path).await?;
+            save(&path.join("folder.json"), &folder).await?;
+            studio
+                .catalog
+                .write()
+                .await
+                .folders
+                .insert(id, (path, folder.clone()));
+            Ok(created(encode(folder)?))
+        }
+        (Method::POST, ["api", "folders", id, "finder"]) => {
+            let path = studio
+                .catalog
+                .read()
+                .await
+                .folders
+                .get(&uuid(id)?)
+                .map(|(path, _)| path.clone())
+                .ok_or_else(Failure::missing)?;
+            open_finder(path).await
+        }
+        _ => Err(Failure::missing()),
+    }
+}
+
+fn path_env(var: &str, default: &str) -> io::Result<PathBuf> {
+    let root = match env::var_os("COMIC_ROOT") {
+        Some(root) => PathBuf::from(root),
+        None => env::current_dir()?,
+    };
+    let path = env::var_os(var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(default));
+    std::path::absolute(path)
+}
+
+#[tokio::main]
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let data = path_env("COMIC_DATA_DIR", "data")?;
+    let exports = path_env("COMIC_EXPORT_DIR", "exports")?;
+    let port = env::var("PORT")
+        .unwrap_or_else(|_| "4173".into())
+        .parse::<u16>()?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let port = listener.local_addr()?.port();
+    let catalog = RwLock::new(catalog_at(&data).await?);
+    let studio = Arc::new(Studio {
+        data,
+        exports,
+        port,
+        catalog,
+        writes: Mutex::new(()),
+        preview_slots: Semaphore::new(2),
+        jobs: Mutex::new(HashMap::new()),
+        recent_exports: Mutex::new(HashMap::new()),
+    });
+    let url = format!("http://127.0.0.1:{port}");
+    println!("Comic Studio · Rust · {url}");
+    if cfg!(target_os = "macos") && env::args().any(|argument| argument == "--open") {
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(&url)
+            .spawn();
+    }
+    axum::serve(listener, Router::new().fallback(route).with_state(studio)).await?;
+    Ok(())
+}

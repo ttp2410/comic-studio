@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="vi" class="booting">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f8fb">
+  <meta name="description" content="Không gian làm truyện tranh trên máy">
+  <title>Comic Studio</title>
+  <link rel="preload" href="/fonts/PatrickHand.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div id="boot-screen" role="status"><span class="brand-mark" aria-hidden="true"></span><strong>Comic Studio</strong><span>Đang mở không gian làm việc…</span></div>
+  <div id="home" class="home">
+    <aside class="home-sidebar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Comic Studio</span></div>
+      <nav class="home-nav" aria-label="Không gian làm việc">
+        <button type="button" id="all-projects" class="nav-button" aria-current="page"><span data-icon="layouts"></span> Tất cả truyện</button>
+        <div class="folder-heading"><span>Thư mục</span><button id="new-folder" class="icon-button" type="button" title="Tạo thư mục" aria-label="Tạo thư mục"><span data-icon="plus"></span></button></div>
+        <div id="folder-list" class="folder-list"></div><button id="trash-projects" class="nav-button" type="button">Thùng rác</button>
+      </nav>
+      <div class="home-sidebar-foot"><span class="online-dot"></span> Lưu trên máy</div>
+    </aside>
+    <main class="home-main">
+      <header class="home-header"><span><span data-icon="folder"></span> Không gian làm việc</span><span class="local-label">Dự án trên máy</span></header>
+      <div class="home-content">
+        <section class="home-hero">
+          <div class="hero-content"><span class="hero-eyebrow" id="home-eyebrow">KHÔNG GIAN SÁNG TÁC</span><h1 id="home-title">Câu chuyện bắt đầu từ đây.</h1><p id="home-description">Chọn bố cục, thêm nhân vật và kể câu chuyện theo cách của bạn.</p><div id="resume-meta" class="resume-meta" hidden></div><div class="hero-actions"><button id="resume-project" class="button primary" type="button" hidden>Tiếp tục vẽ <span aria-hidden="true">→</span></button><button id="hero-create" type="button" class="button primary" disabled><span data-icon="plus"></span> Tạo truyện</button><button id="import-package" class="button quiet" type="button">Mở gói dự án</button><input id="package-file" type="file" accept=".json" hidden><button id="hero-folder" hidden class="button quiet" type="button" disabled><span data-icon="folder"></span> Tạo thư mục</button></div></div>
+          <div class="hero-art" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+        </section>
+        <section class="home-section">
+          <div class="section-head"><div><h2 id="home-projects-heading">Tất cả truyện</h2><span id="home-project-count"></span></div><button id="folder-finder" type="button" class="button outlined" hidden><span data-icon="folder"></span> Mở Finder</button></div>
+          <div id="home-projects" class="project-grid"><p class="muted">Đang tải dự án…</p></div>
+        </section>
+        <section class="home-section home-templates"><div class="section-head"><h2>Bắt đầu với bố cục</h2></div><div id="home-layouts" class="template-grid"></div></section>
+      </div>
+    </main>
+  </div>
+
+  <div id="editor" class="studio" hidden>
+    <header class="topbar">
+      <button id="show-home" class="button home-link" type="button" title="Về danh sách truyện"><span class="brand-mark" aria-hidden="true"></span><span>Dự án</span></button>
+      <div class="header-divider"></div>
+      <button id="projects-button" class="button project-button" type="button" aria-haspopup="dialog" title="Đổi tên dự án"><span class="project-identity"><span id="project-title">Dự án</span><small id="work-context">Đang làm</small></span><span data-icon="down"></span></button>
+      <button id="save-now" class="button save-button" type="button" title="Lưu thay đổi (⌘/Ctrl+S)">Lưu</button><span id="save-status" class="save-status" role="status"><i class="online-dot"></i><span>Đang mở…</span></span>
+      <div class="top-actions">
+        <div class="history"><button id="undo" class="icon-button" type="button" title="Hoàn tác (⌘/Ctrl+Z)" aria-label="Hoàn tác" disabled><span data-icon="undo"></span></button><button id="redo" class="icon-button" type="button" title="Làm lại (⌘/Ctrl+Shift+Z)" aria-label="Làm lại" disabled><span data-icon="redo"></span></button></div>
+        <button id="export" class="button primary" type="button" disabled><span data-icon="export"></span> Xuất truyện</button>
+      </div>
+    </header>
+
+    <div class="workbench" id="workbench">
+      <aside id="library-panel" class="library sidebar" aria-label="Thư viện">
+        <div class="sidebar-head"><h2>Thư viện</h2><button id="collapse-library" class="icon-button" title="Thu thư viện" aria-label="Thu thư viện" type="button"><span data-icon="chevronLeft"></span></button></div>
+        <div class="tabs" role="group" aria-label="Chế độ thư viện">
+          <button type="button" class="tab active" data-view="assets" aria-pressed="true"><span data-icon="image"></span> Ảnh</button>
+          <button type="button" class="tab" data-view="layouts" aria-pressed="false"><span data-icon="layouts"></span> Khung</button>
+          <button type="button" class="tab" data-view="tags" aria-pressed="false">Tag</button>
+          <button type="button" class="tab" data-view="bubbles" aria-pressed="false"><span data-icon="bubble"></span> Thoại</button>
+        </div>
+        <section id="assets-view" class="library-view"><div id="background-banner" class="background-banner" hidden><span id="background-banner-text"></span><button type="button" id="cancel-background" class="icon-button" aria-label="Hủy chọn nền"><span data-icon="close"></span></button></div>
+          <div class="library-actions">
+            <button id="import-folder" class="button outlined" type="button"><span data-icon="folder"></span> Nhập thư mục</button>
+            <button id="import-files" class="icon-button outlined" type="button" title="Nhập ảnh lẻ" aria-label="Nhập ảnh lẻ"><span data-icon="upload"></span></button>
+          </div>
+          <label class="search"><span data-icon="search"></span><input id="asset-search" placeholder="Tìm nhân vật, trạng thái" aria-label="Tìm nhân vật hoặc trạng thái"></label>
+          <label class="favorite-filter"><input id="favorites-only" type="checkbox"> Chỉ ảnh yêu thích ★</label><div id="asset-list" class="asset-list"></div>
+        </section>
+        <section id="layouts-view" class="library-view" hidden><p class="sidebar-note">Chọn mẫu hoặc kéo mẫu lên trang. Dùng công cụ <strong>Chỉnh khung</strong> để di chuyển đường chia.</p><div id="layout-list" class="layout-list"></div></section>
+        <section id="tags-view" class="library-view" hidden><p class="sidebar-note">Kéo tag vào trang. Nắm chấm tròn để xoay, góc vuông để đổi kích thước.</p><div id="tag-list" class="layout-list"></div></section>
+        <section id="bubbles-view" class="library-view" hidden><p class="sidebar-note">Kéo mẫu thoại vào khung hoặc bấm để đặt vào khung đang chọn.</p><div id="bubble-list" class="layout-list"></div></section>
+        <input id="files" type="file" accept=".png,.jpg,.jpeg,.webp,.gif,.svg" multiple hidden>
+        <input id="folder" type="file" webkitdirectory multiple hidden>
+      </aside>
+
+      <main class="workspace">
+        <div class="workspace-head">
+          <div class="workspace-title"><button id="toggle-library" type="button" class="button panel-toggle" aria-expanded="true" aria-controls="library-panel" title="Ẩn hoặc hiện thư viện"><span data-icon="image"></span><span>Thư viện</span></button><div class="page-navigation" role="group" aria-label="Điều hướng trang">
+            <button id="previous-sheet" class="icon-button" type="button" aria-label="Trang trước" aria-keyshortcuts="PageUp" title="Trang trước (Page Up)"><span data-icon="chevronLeft"></span></button>
+            <label class="page-jump"><span class="sr-only">Chuyển đến trang</span><select id="page-jump" aria-label="Chuyển đến trang"></select><span data-icon="down" aria-hidden="true"></span></label>
+            <button id="next-sheet" class="icon-button" type="button" aria-label="Trang sau" aria-keyshortcuts="PageDown" title="Trang sau (Page Down)"><span data-icon="chevronRight"></span></button>
+          </div><span id="page-heading" class="sr-only">Trang 01</span></div>
+          <div class="workspace-actions">
+            <button class="button tool" id="layout-tool" type="button" aria-pressed="false" title="Kéo đường chia để chỉnh khung (G)"><span data-icon="layouts"></span><span>Chỉnh khung</span></button>
+            <button id="new-page" class="button primary" type="button"><span data-icon="plus"></span>Thêm trang</button>
+            <button id="page-options-button" class="icon-button" type="button" aria-label="Thao tác với trang" aria-haspopup="menu" aria-expanded="false" title="Nhân bản, sắp xếp và xóa trang"><span aria-hidden="true" class="page-ellipsis">⋯</span></button>
+            <button id="toggle-properties" type="button" class="button panel-toggle" aria-expanded="true" aria-controls="properties-panel" title="Ẩn hoặc hiện bảng chỉnh sửa"><span data-icon="sidebarRight"></span><span>Chỉnh sửa</span></button>
+          </div>
+        </div>
+        <div id="workspace-tools"><label class="snap-option"><input id="snap-toggle" type="checkbox" checked> Bắt dính <small>Alt: tạm tắt</small></label></div>
+        <div class="stage" id="stage">
+          <div class="board" id="board"></div>
+        </div>
+        <div class="workspace-foot"><span id="canvas-hint"><span data-icon="cursor"></span><span id="canvas-hint-text">Cuộn ngang để xem trang · Giữ Space + kéo để di chuyển</span></span><div class="zoom"><button id="zoom-out" class="icon-button" type="button" aria-label="Thu nhỏ"><span data-icon="minus"></span></button><span id="zoom-value">—</span><button id="zoom-in" class="icon-button" type="button" aria-label="Phóng to"><span data-icon="plus"></span></button><span class="zoom-divider"></span><button id="zoom-fit" class="icon-button" type="button" title="Vừa vùng nhìn" aria-label="Vừa vùng nhìn"><span data-icon="fit"></span></button></div></div>
+
+      </main>
+
+      <aside id="properties-panel" class="properties sidebar" aria-label="Thuộc tính">
+        <div class="sidebar-head"><h2 id="selection-title">Trang truyện</h2><button id="collapse-properties" class="icon-button" type="button" title="Thu bảng chỉnh sửa" aria-label="Thu bảng chỉnh sửa"><span data-icon="chevronRight"></span></button></div>
+        <div id="inspector"></div><details class="layers-section"><summary>Lớp trên trang</summary><div id="layer-list"></div></details>
+      </aside>
+    </div>
+  </div>
+
+  <dialog id="projects-dialog" class="dialog">
+    <div class="dialog-head"><h2>Thông tin truyện</h2><button class="icon-button" type="button" data-close="projects-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
+    <form id="rename-form" class="project-form"><label for="rename-title">Tên truyện</label><input id="rename-title" required maxlength="100"><div class="dialog-actions"><button id="project-finder" type="button" class="button outlined"><span data-icon="folder"></span> Mở Finder</button><button type="submit" class="button primary">Lưu tên</button></div></form>
+  </dialog>
+  <dialog id="create-dialog" class="dialog">
+    <div class="dialog-head"><h2>Tạo truyện</h2><button class="icon-button" type="button" data-close="create-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
+    <form id="create-form" class="project-form"><label for="create-title">Tên truyện</label><input id="create-title" placeholder="Ví dụ Mèo Mực" maxlength="100" required><label for="create-folder">Lưu trong</label><select id="create-folder"></select><label for="create-layout">Bố cục trang đầu</label><select id="create-layout"></select><div class="dialog-actions"><button type="submit" class="button primary"><span data-icon="plus"></span> Tạo truyện</button></div></form>
+  </dialog>
+  <dialog id="folder-dialog" class="dialog">
+    <div class="dialog-head"><h2>Tạo thư mục</h2><button class="icon-button" type="button" data-close="folder-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
+    <form id="folder-form" class="project-form"><label for="folder-name">Tên thư mục</label><input id="folder-name" placeholder="Ví dụ Truyện đang vẽ" maxlength="100" required><div class="dialog-actions"><button type="submit" class="button primary"><span data-icon="plus"></span> Tạo thư mục</button></div></form>
+  </dialog>
+  <dialog id="import-dialog" class="dialog">
+    <div class="dialog-head"><h2>Nhập ảnh nhân vật</h2><button class="icon-button" type="button" data-close="import-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
+    <form id="import-form" class="project-form">
+      <p id="import-description"></p>
+      <div id="character-field" class="character-field"><label for="character-name">Nhân vật</label><input id="character-name" list="character-names" maxlength="70" placeholder="Ví dụ Mèo Mực"><datalist id="character-names"></datalist></div>
+      <button type="submit" class="button primary"><span data-icon="upload"></span>Nhập ảnh</button>
+    </form>
+  </dialog>
+  <dialog id="export-dialog" class="dialog">
+    <div class="dialog-head"><h2>Xuất truyện</h2><button class="icon-button" type="button" data-close="export-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
+    <div class="export-options"><label>Trang cần xuất<input id="export-pages" placeholder="Tất cả · hoặc 1,3-5"></label><label>Kích thước<select id="export-scale"><option value="1">900 × 1200</option><option value="2">1800 × 2400</option><option value="3">2700 × 3600</option></select></label><label>Định dạng<select id="export-format"><option value="png">PNG từng trang</option><option value="pdf">PDF + PNG</option><option value="cbz">CBZ + PNG</option></select></label></div><p id="export-info"></p><progress id="export-progress" hidden></progress><code id="export-path" hidden></code>
+    <button id="export-confirm" type="button" class="button primary"><span data-icon="export"></span>Xuất vào thư mục mới</button>
+    <button id="export-copy" type="button" class="button outlined" hidden><span data-icon="copy"></span>Chép đường dẫn</button>
+    <button id="export-finder" type="button" class="button outlined" hidden><span data-icon="folder"></span>Mở Finder</button>
+  </dialog>
+  <div id="page-options" class="context-menu" role="menu" aria-label="Thao tác với trang" hidden>
+    <div class="menu-heading" id="page-menu-title">Trang truyện</div>
+    <button id="copy-page" type="button" role="menuitem"><span data-icon="copy"></span>Nhân bản trang</button>
+    <button id="page-up" type="button" role="menuitem"><span data-icon="up"></span>Đưa lên trước</button>
+    <button id="page-down" type="button" role="menuitem"><span data-icon="down"></span>Đưa ra sau</button>
+    <div class="menu-divider" role="separator"></div>
+    <button id="delete-page" type="button" role="menuitem" class="danger"><span data-icon="trash"></span>Xóa trang</button>
+  </div>
+  <input type="file" id="background-file" accept=".png,.jpg,.jpeg,.webp,.gif,.svg" hidden>
+  <div id="project-menu" class="context-menu" role="menu" aria-label="Thao tác dự án" hidden></div>
+  <dialog id="manage-project-dialog" class="dialog">
+    <form id="manage-project-form">
+      <div class="dialog-head"><h2 id="manage-project-heading"></h2><button type="button" class="icon-button" data-close="manage-project-dialog" aria-label="Đóng">×</button></div>
+      <p id="manage-project-description"></p>
+      <label id="manage-name-label">Tên truyện<input id="manage-project-name" maxlength="160"></label>
+      <label id="manage-folder-label">Thư mục<select id="manage-project-folder"></select></label>
+      <div class="dialog-actions"><button type="button" class="button outlined" data-close="manage-project-dialog">Hủy</button><button id="manage-project-submit" class="button primary" type="submit">Lưu</button></div>
+    </form>
+  </dialog>
+  <div id="context-menu" class="context-menu" role="menu" aria-label="Thao tác nhanh" hidden></div>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

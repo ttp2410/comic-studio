@@ -1,0 +1,340 @@
+import { WIDTH, HEIGHT, geometry, panelPath, sketchPanelStrokes, clamp, frameBorder } from './geometry.js';
+
+export const fonts = {
+  handcaps: {name:'Patrick Hand SC · Comic chữ hoa',css:'"Patrick Hand SC", "Be Vietnam Pro", sans-serif'},
+  roboto: {name:"Roboto",css:'"Roboto", "Be Vietnam Pro", Arial, sans-serif'},
+  vietnam: {name:'Be Vietnam Pro',css:'"Be Vietnam Pro", sans-serif'},
+  nunito: {name:'Nunito · Tròn mềm',css:'"Nunito", sans-serif'},
+  hand: {name:'Patrick Hand · Viết tay',css:'"Patrick Hand", "Be Vietnam Pro", cursive'},
+  rounded: { name: 'Tròn', css: '"Trebuchet MS", Arial, sans-serif' },
+  sans: { name: 'Sans', css: 'Arial, sans-serif' },
+  serif: { name: 'Serif', css: 'Georgia, serif' },
+  mono: { name: 'Máy đánh chữ', css: '"Courier New", monospace' },
+  comic: { name: 'Comic', css: '"Comic Sans MS", "Trebuchet MS", Arial, sans-serif' }
+};
+
+export function localPoint(box,x,y) {
+  const angle = -(box.rotation || 0)*Math.PI/180;
+  const cx=box.x+box.w/2,cy=box.y+box.h/2;
+  return {x:cx+(x-cx)*Math.cos(angle)-(y-cy)*Math.sin(angle),y:cy+(x-cx)*Math.sin(angle)+(y-cy)*Math.cos(angle)};
+}
+export function includesPoint(box, x, y) {
+  if (box.rotation) ({x,y}=localPoint(box,x,y));
+  return x >= box.x && x <= box.x + box.w && y >= box.y && y <= box.y + box.h;
+}
+
+const graphemes = new Intl.Segmenter('vi', {granularity:'grapheme'});
+function linesFor(ctx, text, maxWidth) {
+  return String(text ?? '').normalize('NFC').split('\n').flatMap((paragraph) => {
+    const lines = [];
+    let line = '';
+    for (const word of paragraph.trim().split(/\s+/)) {
+      const candidate = line ? `${line} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        line = candidate;
+        continue;
+      }
+      if (line) lines.push(line);
+      line = '';
+      for (const {segment:character} of graphemes.segment(word)) {
+        if (line && ctx.measureText(line + character).width > maxWidth) {
+          lines.push(line);
+          line = '';
+        }
+        line += character;
+      }
+    }
+    lines.push(line);
+    return lines;
+  });
+}
+
+export const bubbleStyles = {
+  tag: {name:'Tag trắng · Tùy chỉnh',font: 'hand',text:'NHÃN CỦA BẠN',fill:'#ffffff',stroke:2,tag:true,bold:false},
+  modern: {name:'Thoại viết tay',font: 'hand',stroke:2,bold:false},
+  soft: {name:'Thoại mềm',font: 'hand',stroke:0,fill:'#e5f5f5',bold:false},
+  tagName: {name:'Tag · Nhân vật',font: 'hand',text:'MINH AN',fill:'#2b4d7d',color:'#ffffff',stroke:0,tag:true},
+  tagPlace: {name:'Tag · Địa điểm',font: 'hand',text:'SÀI GÒN',fill:'#84cfd1',stroke:0,tag:true},
+  tagTime: {name:'Tag · Thời gian',font: 'hand',text:'08:30 · SÁNG',fill:'#f1f3f8',stroke:0,tag:true},
+  note: {name:'Thẻ chú thích',font: 'hand',text:'Một ngày mới bắt đầu…',fill:'#f4f0f7',stroke:0,tag:true,bold:false},
+  oval: { name: 'Bầu dục', font: 'hand' },
+  rounded: { name: 'Hội thoại', font: 'hand' },
+  thought: { name: 'Suy nghĩ', font: 'hand' },
+  shout: { name: 'Hét', font: 'hand' },
+  whisper: { name: 'Thì thầm', font: 'hand', italic: true, bold: false },
+  caption: { name: 'Chú thích', font: 'hand', align: 'left', fill: '#fff7dd', bold: false },
+  sfx: { name: 'Hiệu ứng', font: 'hand', text: 'RẦM!', bold: true }
+};
+
+function burstPath(ctx, x, y, w, h) {
+  const teeth = 14;
+  for (let i = 0; i < teeth * 2; i++) {
+    const angle = -Math.PI / 2 + i / (teeth * 2) * Math.PI * 2;
+    const radius = i % 2 ? .80 : 1;
+    const dx = x + w / 2 + Math.cos(angle) * w / 2 * radius;
+    const dy = y + h / 2 + Math.sin(angle) * h / 2 * radius;
+    if (i === 0) ctx.moveTo(dx, dy);
+    else ctx.lineTo(dx, dy);
+  }
+  ctx.closePath();
+}
+
+function thoughtPath(ctx, x, y, w, h) {
+  const count = 11;
+  const point = (angle, scale) => [x + w / 2 + Math.cos(angle) * w / 2 * scale,
+    y + h / 2 + Math.sin(angle) * h / 2 * scale];
+  ctx.moveTo(...point(0, .90));
+  for (let i = 0; i < count; i++) {
+    const angle = i / count * Math.PI * 2;
+    const span = Math.PI * 2 / count;
+    ctx.bezierCurveTo(...point(angle + span * .14, 1.06), ...point(angle + span * .86, 1.06),
+      ...point(angle + span, .90));
+  }
+  ctx.closePath();
+}
+
+export function drawBubble(ctx, item) {
+  const { x, y, w, h } = item;
+  const style = item.style;
+  const speech = ['modern','soft','oval', 'rounded', 'thought', 'shout', 'whisper'].includes(style);
+  const hasTail = speech && item.tail !== 'none';
+  const body = hasTail ? h * .82 : h;
+  const outline = item.outline || '#142025';
+  const stroke = item.stroke ?? 4;
+  ctx.fillStyle = item.fill || '#fff';
+  ctx.strokeStyle = outline;
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+  ctx.lineWidth = stroke || 1;
+  if (style !== 'sfx') {
+    ctx.beginPath();
+    if (style === 'oval' || style === 'whisper') {
+      ctx.ellipse(x + w / 2, y + body / 2, w / 2, body / 2, 0, 0, Math.PI * 2);
+    } else if (style === 'thought') {
+      thoughtPath(ctx, x, y, w, body);
+    } else if (style === 'shout') {
+      burstPath(ctx, x, y, w, body);
+    } else {
+      ctx.roundRect(x, y, w, body, item.radius !== undefined ? Math.min(item.radius,w/2,body/2) : style === 'tag' ? Math.min(item.radius ?? 12,body/2,w/2) : style.startsWith('tag') ? body/2 : ['modern','soft','note'].includes(style) ? Math.min(18,body*.16) : style === 'caption' ? Math.min(6, body / 3) : Math.min(w, body) * .22);
+    }
+    ctx.fill();
+    if (style === 'whisper') ctx.setLineDash([Math.max(3, stroke * 2), Math.max(4, stroke * 2)]);
+    if (stroke) ctx.stroke();
+    ctx.setLineDash([]);
+  }
+  if (hasTail) {
+    const direction = item.tail === 'left' ? -1 : item.tail === 'center' ? 0 : 1;
+    const edge = x + w * (.5 + .16 * direction);
+    const join = y + body * (['oval', 'whisper', 'shout', 'thought'].includes(style) ? .92 : 1);
+    if (style === 'thought') {
+      for (const [dx, dy, radius] of [[.038, .88, .042], [.082, .97, .022]]) {
+        ctx.beginPath();
+        ctx.ellipse(edge + w * dx * direction, y + h * dy, Math.min(radius * w, .09 * h), radius * h, 0, 0, Math.PI * 2);
+        ctx.fill();
+        if (stroke) ctx.stroke();
+      }
+    } else {
+      const left = edge - w * .055;
+      const right = edge + w * .055;
+      const tailTop = join - Math.min(5, body * .07);
+      const tip = item.tailPoint ? x+item.tailPoint.x*w : edge + direction * w * .14;
+      const tipY=item.tailPoint ? y+item.tailPoint.y*h : y+h;
+      const curve=item.tailCurve ?? .5;
+      ctx.beginPath();
+      ctx.moveTo(left, tailTop);
+      ctx.quadraticCurveTo(edge+(tip-edge)*curve, join+(tipY-join)*.5, tip, tipY);
+      ctx.quadraticCurveTo(edge+w*.08+(tip-edge)*curve, join+(tipY-join)*.5, right, tailTop);
+      ctx.fill();
+      if (stroke) {
+        ctx.stroke();
+        ctx.strokeStyle = item.fill || '#fff';
+        ctx.lineWidth = stroke + 2;
+        ctx.beginPath();
+        ctx.moveTo(left + stroke / 2, tailTop);
+        ctx.lineTo(right - stroke / 2, tailTop);
+        ctx.stroke();
+      }
+    }
+  }
+
+  const textWidth = Math.max(8,Math.min(w-2*(item.textPadding ?? 0),w * (['oval', 'whisper', 'thought', 'shout'].includes(style) ? .67 : .88)));
+  const maxHeight = Math.max(8,Math.min(body-2*(item.textPadding ?? 0),body * (style === 'sfx' ? .94 : .76)));
+  const lineHeight = item.lineHeight ?? 1.18;
+  const face = (fonts[item.font] || fonts.hand).css;
+  const measure = (size) => {
+    ctx.font = `${item.italic ? 'italic ' : ''}${item.bold ? 700 : 400} ${size}px ${face}`;
+    return linesFor(ctx, item.text, textWidth);
+  };
+  let size = item.fontSize || 32;
+  let lines = measure(size);
+  if (item.autoFit !== false && lines.length * size * lineHeight > maxHeight) {
+    let low = 8;
+    let high = size;
+    while (high - low > 1) {
+      const next = Math.floor((low + high) / 2);
+      if (measure(next).length * next * lineHeight <= maxHeight) low = next;
+      else high = next;
+    }
+    size = low;
+    lines = measure(size);
+  }
+  const leading = size * lineHeight;
+  const maxLines = Math.max(1, Math.floor(maxHeight / leading));
+  const overflow=lines.length > maxLines;
+  if (overflow) {
+    lines = lines.slice(0, maxLines);
+    let last = lines.at(-1);
+    while (last && ctx.measureText(last + '…').width > textWidth) last = [...graphemes.segment(last)].slice(0,-1).map(p=>p.segment).join('');
+    lines[maxLines - 1] = last + '…';
+  }
+  const align = item.align || 'center';
+  const middle = x + w / 2;
+  const textX = middle + textWidth / 2 * (align === 'left' ? -1 : align === 'right' ? 1 : 0);
+  ctx.fillStyle = item.color || '#142025';
+  ctx.textAlign = align;
+  ctx.textBaseline = 'middle';
+  lines.forEach((line, index) => {
+    const textY = y + body / 2 + (index - (lines.length - 1) / 2) * leading;
+    if (style === 'sfx' && stroke) {
+      ctx.lineWidth = stroke * 2;
+      ctx.strokeStyle = outline;
+      ctx.strokeText(line, textX, textY, textWidth);
+    }
+    ctx.fillText(line, textX, textY, textWidth);
+  });
+  return {overflow,size};
+}
+
+function drawGuides(ctx, guides, zoom, key, theme) {
+  for (const guide of guides) {
+    const active = guide.key === key;
+    ctx.strokeStyle = active ? theme.galaxy : theme.purple;
+    ctx.lineWidth = (active ? 2 : 1.3) / zoom;
+    ctx.setLineDash([5 / zoom, 4 / zoom]);
+    ctx.beginPath();
+    ctx.moveTo(...guide.startPoint);
+    ctx.lineTo(...guide.endPoint);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    for (const [index, [x, y]] of [guide.startPoint, guide.midpoint, guide.endPoint].entries()) {
+      ctx.fillStyle = active || index === 1 ? theme.aqua : '#fff';
+      ctx.beginPath();
+      ctx.roundRect(x - 5 / zoom, y - 5 / zoom, 10 / zoom, 10 / zoom, index === 1 ? 2 / zoom : 5 / zoom);
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+}
+
+function drawItem(ctx, item, getImage) {
+  if (item.hidden) return;
+  ctx.save();
+  if (item.rotation) {
+    ctx.translate(item.x+item.w/2,item.y+item.h/2);
+    ctx.rotate(item.rotation*Math.PI/180);
+    ctx.translate(-item.x-item.w/2,-item.y-item.h/2);
+  }
+  ctx.globalAlpha = clamp((item.opacity ?? 100) / 100, 0, 1);
+  if (item.type === 'bubble') drawBubble(ctx, item);
+  else {
+    const image = getImage(item.asset);
+    if (image?.complete && image.naturalWidth) {
+      ctx.translate(item.x + (item.flip ? item.w : 0), item.y);
+      ctx.scale(item.flip ? -1 : 1, 1);
+      ctx.drawImage(image, 0, 0, item.w, item.h);
+    }
+  }
+  ctx.restore();
+}
+
+export function drawPage(ctx, page, getImage, preview = {}) {
+  const { panels, guides } = geometry(page);
+  const itemLists = Array.from(panels, () => []);
+  for (const item of page.items) if (!item.free && !item.hidden) itemLists[item.panel]?.push(item);
+  const zoom = preview.zoom || 1;
+  const theme = preview.theme;
+  ctx.save();
+  ctx.setTransform(ctx.canvas.width / WIDTH, 0, 0, ctx.canvas.height / HEIGHT, 0, 0);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, WIDTH, HEIGHT);
+  panels.forEach((panel, index) => {
+    const path = panelPath(page, panel, index);
+    const items = itemLists[index].filter(item => item.background).concat(itemLists[index].filter(item => !item.background));
+    const color = page.panels?.[index]?.fill || '#ffffff';
+    ctx.fillStyle = preview.guides && !items.length && color === '#ffffff' ? theme.panel : color;
+    ctx.fill(path);
+    ctx.save();
+    ctx.clip(path);
+    if (preview.guides && !items.length) {
+      ctx.fillStyle = theme.label;
+      ctx.font = `400 ${14 / zoom}px ${theme.labelFont || fonts.hand.css}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`Khung ${index + 1}`, panel.x + panel.w / 2, panel.y + panel.h / 2);
+    }
+    for (const item of items) drawItem(ctx, item, getImage);
+    const border = frameBorder(page, index);
+    if (border.borderWidth > 0 && border.borderStyle !== 'none') {
+      ctx.strokeStyle = border.borderColor;
+      // Clip the outer half: the requested width is the visible inner stroke.
+      const dotted = border.borderStyle === 'dotted';
+      const handDrawn = border.borderStyle === 'hand-drawn';
+      ctx.lineWidth = border.borderWidth * (dotted || handDrawn ? 1 : 2);
+      ctx.lineJoin = 'round';
+      ctx.lineCap = dotted || handDrawn ? 'round' : 'butt';
+      ctx.setLineDash(border.borderStyle === 'dashed' ? [border.borderWidth * 4, border.borderWidth * 3]
+        : dotted ? [.01, border.borderWidth * 2] : []);
+      if (handDrawn) {
+        for (const stroke of sketchPanelStrokes(page, panel, index, border.borderWidth)) {
+          ctx.lineWidth = stroke.width;
+          ctx.stroke(stroke.path);
+        }
+      } else {
+        ctx.stroke(dotted ? panelPath(page, panel, index, border.borderWidth / 2) : path);
+      }
+    }
+    ctx.restore();
+    // Selection is an editor guide outside the artwork, never the real border.
+    if (preview.guides && preview.panel === index && !preview.item) {
+      ctx.save();
+      ctx.strokeStyle = theme.galaxy;
+      ctx.lineWidth = 1 / zoom;
+      ctx.setLineDash([3 / zoom, 4 / zoom]);
+      const outside = new Path2D();
+      outside.rect(-WIDTH, -HEIGHT, WIDTH * 3, HEIGHT * 3);
+      outside.addPath(path);
+      ctx.clip(outside, 'evenodd');
+      ctx.lineWidth = 3 / zoom;
+      ctx.stroke(path);
+      ctx.restore();
+    }
+  });
+  for (const item of page.items.filter(item => item.free)) drawItem(ctx, item, getImage);
+  if (preview.editLayout) drawGuides(ctx, guides, zoom, preview.divider, theme);
+  const selected = preview.item && page.items.find(item => item.id === preview.item);
+  if (selected && !selected.hidden) {
+    const { x, y, w, h } = selected;
+    ctx.save();
+    ctx.translate(x+w/2,y+h/2);
+    ctx.rotate((selected.rotation || 0)*Math.PI/180);
+    ctx.translate(-x-w/2,-y-h/2);
+    const handle = 10 / zoom;
+    ctx.strokeStyle = theme.galaxy;
+    ctx.lineWidth = 1.5 / zoom;
+    ctx.strokeRect(x, y, w, h);
+    if (!selected.locked) {
+      ctx.beginPath();
+      ctx.moveTo(x+w/2,y);
+      ctx.lineTo(x+w/2,y-28/zoom);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x+w/2,y-28/zoom,6/zoom,0,Math.PI*2);
+      ctx.fillStyle = '#ffffff'; ctx.fill(); ctx.stroke();
+      ctx.fillStyle = theme.aqua;
+      ctx.fillRect(x + w - handle / 2, y + h - handle / 2, handle, handle);
+      ctx.strokeRect(x + w - handle / 2, y + h - handle / 2, handle, handle);
+    }
+    ctx.restore();
+  }
+  ctx.restore();
+}

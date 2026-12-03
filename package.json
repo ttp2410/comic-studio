@@ -1,0 +1,7 @@
+{
+  "name": "comic-studio",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "dev": "cargo run --locked", "start": "cargo run --locked --release" }
+}
