@@ -1,64 +1,148 @@
-# Comic Studio
+<div align="center">
+  <img src="docs/assets/comic-studio-mark.svg" width="48" height="48" alt="">
+  <h1>Comic Studio</h1>
+  <p><strong>Turn your artwork into stories.</strong></p>
+  <p>A local-first comic editor for creating illustrated stories with your own artwork.</p>
+  <p><img src="docs/assets/comic-studio-badges.svg" width="271" height="25" alt="Rust, JavaScript, Canvas 2D, and local-first storage"></p>
+  <p><a href="#getting-started">Getting Started</a> · <a href="#features">Features</a> · <a href="https://github.com/ttp2410/comic-studio/releases">Releases</a></p>
+</div>
 
-Comic Studio is a local-first editor for creating comic pages and exporting them as PNG, PDF, or CBZ. A Rust server handles local files, and the editor runs in your browser using Canvas 2D.
+![Comic Studio editor showing two pages of a sample comic, with the asset library and panel properties open](docs/assets/editor-preview.jpg)
 
-## Run locally
+## Getting Started
 
-Install Git and a stable Rust toolchain with Cargo. Use a modern web browser. On Windows, use the Rust MSVC toolchain and install Visual Studio Build Tools with **Desktop development with C++**.
+<table>
+  <tr>
+    <td width="50%">
+      <strong>Download</strong>
+      <p>Get a prebuilt release for Windows x64 or macOS with Apple Silicon.</p>
+      <a href="https://github.com/ttp2410/comic-studio/releases/latest">View releases</a>
+    </td>
+    <td width="50%">
+      <strong>Build from Source</strong>
+      <p>Clone the repository and start the editor with <code>cargo run</code>.</p>
+      <a href="#build-from-source">View commands</a>
+    </td>
+  </tr>
+</table>
 
-1. Clone the repository and start the local server.
+### Download
 
-   ```sh
-   git clone https://github.com/ttp2410/comic-studio.git
-   cd comic-studio
-   cargo run
-   ```
+Get the ZIP for your platform from [GitHub Releases](https://github.com/ttp2410/comic-studio/releases/latest).
 
-2. When the server prints its address, open **[http://localhost:4173/](http://localhost:4173/)** in your browser. The default port is `4173`.
-
-The first run compiles the application. Keep the terminal open while editing. Press **Ctrl+C** in that terminal to stop the server.
-
-Comic Studio opens in English by default. Use the flag menu in the workspace or editor to switch to Vietnamese. The browser remembers your choice.
-
-On macOS, you can also double-click **Mở Comic Studio.command** in Finder to build and open the editor.
-
-FFmpeg and `cwebp` are optional and speed up image previews.
-
-## Local files
-
-| Directory | Contents |
+| Platform | Launcher |
 | --- | --- |
-| `data/` | Editable projects, source images, and local history |
-| `exports/` | Rendered files, organized into a new folder for each export |
+| macOS with Apple Silicon | `Start Comic Studio.command` |
+| Windows x64 | `Start Comic Studio.cmd` |
 
-These directories are ignored by Git. Back up `data/` to keep an editable copy of your work.
+Extract the entire ZIP into a writable folder and open the launcher. If the browser does not open automatically, use the local address printed in the terminal.
 
-<details>
-<summary>Optional network settings</summary>
+For other platforms, build Comic Studio from source using the instructions below.
 
-Set `PORT` before running `cargo run` to use a different port.
+### Build from Source
 
-To access Comic Studio from another device on your local network, set `COMIC_BIND_IP` to this computer's LAN IPv4 address. Replace `192.168.1.50` in these examples with that address.
+Make sure you have [Git](https://git-scm.com/), [Rust](https://www.rust-lang.org/tools/install), and a modern web browser installed.
+
+```sh
+git clone https://github.com/ttp2410/comic-studio.git
+cd comic-studio
+cargo run
+```
+
+Open [**http://localhost:4173**](http://localhost:4173/) in your browser.
+
+The first launch compiles the application. Keep the terminal running while using Comic Studio and press `Ctrl+C` to stop the server.
+
+> On Windows, use the Rust MSVC toolchain and install Visual Studio Build Tools with the **Desktop development with C++** workload.
+
+## Features
+
+- **Flexible layouts** — Arrange and customize comic panels in portrait, square, or landscape formats.
+- **Creative workspace** — Compose scenes using your own characters, backgrounds, and artwork.
+- **Dialogue** — Add dialogue and bring your characters to life, with Vietnamese text support.
+- **Multi-page editing** — Create anything from a single comic strip to an entire chapter.
+- **Export your way** — Save individual pages as PNG or bundle your entire comic as PDF or CBZ.
+- **Local-first** — Keep your projects, artwork, and exports on your own computer.
+
+No accounts. No cloud storage required. Your stories stay yours.
+
+## How It Works
+
+Comic Studio combines a browser-based editing experience with a local Rust server.
+
+The browser handles the interactive canvas, while Rust manages project persistence, source artwork, and exported files.
+
+Everything is stored locally, so you can close the editor and pick up where you left off the next time you launch it.
+
+## Local Storage
+
+| Directory  | Description                                          |
+| ---------- | ---------------------------------------------------- |
+| `data/`    | Editable projects, source artwork, and local history |
+| `exports/` | Rendered comics, organized by export                 |
+
+Both directories are excluded from Git.
+
+Back up the `data/` directory to preserve your editable projects.
+
+## Configuration
+
+Comic Studio runs on port `4173` by default. To use a different port, set `PORT` before starting the app.
+
+**macOS / Linux**
+
+```sh
+PORT=8080 cargo run
+```
+
+**Windows PowerShell**
+
+```powershell
+$env:PORT = "8080"
+cargo run
+```
+
+### Access over a local network
+
+Comic Studio can also be accessed from another device connected to the same local network.
+
+**macOS / Linux**
 
 ```sh
 COMIC_BIND_IP=192.168.1.50 cargo run
 ```
+
+**Windows PowerShell**
 
 ```powershell
 $env:COMIC_BIND_IP = "192.168.1.50"
 cargo run
 ```
 
-Open the LAN address printed by the server on the other device. Projects and exports are stored on the host computer.
+Replace the example IP with your host computer's LAN address, then open the address printed by the server on your other device.
 
-Comic Studio has no sign-in. Anyone who can reach the LAN address can view and edit projects, so use a trusted network.
+> Comic Studio does not include authentication. Anyone who can reach the server can view and edit projects. Only use this feature on trusted networks.
 
-</details>
+## Development
 
-## Development checks
+Build an optimized release binary.
 
-Build the release binary with `cargo build --release --locked`. To run the JavaScript tests, use Node.js:
+```sh
+cargo build --release --locked
+```
+
+Run JavaScript tests.
 
 ```sh
 node --test tests/studio.test.mjs
 ```
+
+## Releases
+
+Browse the [release history](https://github.com/ttp2410/comic-studio/releases) for new features, improvements, bug fixes, and prebuilt packages.
+
+---
+
+**Every story starts with a blank page.**
+
+Make it yours.

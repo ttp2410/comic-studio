@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="271" height="25" viewBox="0 0 271 25" font-family="system-ui, sans-serif" font-size="11" font-weight="600" text-anchor="middle">
+  <rect width="42" height="24" rx="5" fill="#a94220"/>
+  <rect x="48" width="78" height="24" rx="5" fill="#efd350"/>
+  <rect x="132" width="66" height="24" rx="5" fill="#48536b"/>
+  <rect x="204" width="67" height="24" rx="5" fill="#286565"/>
+  <text x="21" y="16" fill="#fff">Rust</text>
+  <text x="87" y="16" fill="#271e0b">JavaScript</text>
+  <text x="165" y="16" fill="#fff">Canvas 2D</text>
+  <text x="237.5" y="16" fill="#fff">Local-first</text>
+</svg>
