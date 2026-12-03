@@ -27,7 +27,7 @@ try {
     for ($i = 0; $i -lt 50 -and -not $url; $i++) {
         if ($server.HasExited) { throw "Comic Studio exited with code $($server.ExitCode)." }
         $output = Get-Content $log -Raw -ErrorAction SilentlyContinue
-        if ($output -and $output -match 'http://127\.0\.0\.1:\d+') {
+        if ($output -and $output -match 'http://localhost:\d+') {
             $url = $Matches[0]
         } else {
             Start-Sleep -Milliseconds 200

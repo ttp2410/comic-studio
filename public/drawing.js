@@ -1,15 +1,16 @@
+import { t } from './i18n.js';
 import { geometry, panelPath, sketchPanelStrokes, clamp, frameBorder } from './geometry.js';
 
 export const fonts = {
-  handcaps: {name:'Patrick Hand SC · Comic chữ hoa',css:'"Patrick Hand SC", "Be Vietnam Pro", sans-serif'},
+  handcaps: {get name() { return t("Patrick Hand SC · Comic chữ hoa"); },css:'"Patrick Hand SC", "Be Vietnam Pro", sans-serif'},
   roboto: {name:"Roboto",css:'"Roboto", "Be Vietnam Pro", Arial, sans-serif'},
   vietnam: {name:'Be Vietnam Pro',css:'"Be Vietnam Pro", sans-serif'},
-  nunito: {name:'Nunito · Tròn mềm',css:'"Nunito", sans-serif'},
-  hand: {name:'Patrick Hand · Viết tay',css:'"Patrick Hand", "Be Vietnam Pro", cursive'},
-  rounded: { name: 'Tròn', css: '"Trebuchet MS", Arial, sans-serif' },
+  nunito: {get name() { return t("Nunito · Tròn mềm"); },css:'"Nunito", sans-serif'},
+  hand: {get name() { return t("Patrick Hand · Viết tay"); },css:'"Patrick Hand", "Be Vietnam Pro", cursive'},
+  rounded: { get name() { return t("Tròn"); }, css: '"Trebuchet MS", Arial, sans-serif' },
   sans: { name: 'Sans', css: 'Arial, sans-serif' },
   serif: { name: 'Serif', css: 'Georgia, serif' },
-  mono: { name: 'Máy đánh chữ', css: '"Courier New", monospace' },
+  mono: { get name() { return t("Máy đánh chữ"); }, css: '"Courier New", monospace' },
   comic: { name: 'Comic', css: '"Comic Sans MS", "Trebuchet MS", Arial, sans-serif' }
 };
 
@@ -50,20 +51,20 @@ function linesFor(ctx, text, maxWidth) {
 }
 
 export const bubbleStyles = {
-  tag: {name:'Tag trắng · Tùy chỉnh',font: 'hand',text:'NHÃN CỦA BẠN',fill:'#ffffff',stroke:2,tag:true,bold:false},
-  modern: {name:'Thoại viết tay',font: 'hand',stroke:2,bold:false},
-  soft: {name:'Thoại mềm',font: 'hand',stroke:0,fill:'#e5f5f5',bold:false},
-  tagName: {name:'Tag · Nhân vật',font: 'hand',text:'MINH AN',fill:'#2b4d7d',color:'#ffffff',stroke:0,tag:true},
-  tagPlace: {name:'Tag · Địa điểm',font: 'hand',text:'SÀI GÒN',fill:'#84cfd1',stroke:0,tag:true},
-  tagTime: {name:'Tag · Thời gian',font: 'hand',text:'08:30 · SÁNG',fill:'#f1f3f8',stroke:0,tag:true},
-  note: {name:'Thẻ chú thích',font: 'hand',text:'Một ngày mới bắt đầu…',fill:'#f4f0f7',stroke:0,tag:true,bold:false},
-  oval: { name: 'Bầu dục', font: 'hand' },
-  rounded: { name: 'Hội thoại', font: 'hand' },
-  thought: { name: 'Suy nghĩ', font: 'hand' },
-  shout: { name: 'Hét', font: 'hand' },
-  whisper: { name: 'Thì thầm', font: 'hand', italic: true, bold: false },
-  caption: { name: 'Chú thích', font: 'hand', align: 'left', fill: '#fff7dd', bold: false },
-  sfx: { name: 'Hiệu ứng', font: 'hand', text: 'RẦM!', bold: true }
+  tag: {get name() { return t("Tag trắng · Tùy chỉnh"); },font: 'hand',get text() { return t("NHÃN CỦA BẠN"); },fill:'#ffffff',stroke:2,tag:true,bold:false},
+  modern: {get name() { return t("Thoại viết tay"); },font: 'hand',stroke:2,bold:false},
+  soft: {get name() { return t("Thoại mềm"); },font: 'hand',stroke:0,fill:'#e5f5f5',bold:false},
+  tagName: {get name() { return t("Tag · Nhân vật"); },font: 'hand',text:'MINH AN',fill:'#2b4d7d',color:'#ffffff',stroke:0,tag:true},
+  tagPlace: {get name() { return t("Tag · Địa điểm"); },font: 'hand',get text() { return t("SÀI GÒN"); },fill:'#84cfd1',stroke:0,tag:true},
+  tagTime: {get name() { return t("Tag · Thời gian"); },font: 'hand',get text() { return t("08:30 · SÁNG"); },fill:'#f1f3f8',stroke:0,tag:true},
+  note: {get name() { return t("Thẻ chú thích"); },font: 'hand',get text() { return t("Một ngày mới bắt đầu…"); },fill:'#f4f0f7',stroke:0,tag:true,bold:false},
+  oval: { get name() { return t("Bầu dục"); }, font: 'hand' },
+  rounded: { get name() { return t("Hội thoại"); }, font: 'hand' },
+  thought: { get name() { return t("Suy nghĩ"); }, font: 'hand' },
+  shout: { get name() { return t("Hét"); }, font: 'hand' },
+  whisper: { get name() { return t("Thì thầm"); }, font: 'hand', italic: true, bold: false },
+  caption: { get name() { return t("Chú thích"); }, font: 'hand', align: 'left', fill: '#fff7dd', bold: false },
+  sfx: { get name() { return t("Hiệu ứng"); }, font: 'hand', get text() { return t("RẦM!"); }, bold: true }
 };
 
 function burstPath(ctx, x, y, w, h) {
@@ -289,7 +290,7 @@ export function drawPage(ctx, page, getImage, preview = {}) {
       ctx.font = `400 ${14 / zoom}px ${theme.labelFont || fonts.hand.css}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`Khung ${index + 1}`, panel.x + panel.w / 2, panel.y + panel.h / 2);
+      ctx.fillText(t("Khung {0}", index + 1), panel.x + panel.w / 2, panel.y + panel.h / 2);
     }
     for (const item of items) drawItem(ctx, item, getImage);
     const border = frameBorder(page, index);

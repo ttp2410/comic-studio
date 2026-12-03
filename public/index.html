@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="vi" class="booting">
+<html lang="en" class="booting">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -23,7 +23,7 @@
       <div class="home-sidebar-foot"><span class="online-dot"></span> Lưu trên máy</div>
     </aside>
     <main class="home-main">
-      <header class="home-header"><span><span data-icon="folder"></span> Không gian làm việc</span><span class="local-label">Dự án trên máy</span></header>
+      <header class="home-header"><span><span data-icon="folder"></span> Không gian làm việc</span><details id="home-language" class="language-picker" data-language></details></header>
       <div class="home-content">
         <section class="home-hero">
           <div class="hero-content"><span class="hero-eyebrow" id="home-eyebrow">KHÔNG GIAN SÁNG TÁC</span><h1 id="home-title">Câu chuyện bắt đầu từ đây.</h1><p id="home-description">Chọn bố cục, thêm nhân vật và kể câu chuyện theo cách của bạn.</p><div id="resume-meta" class="resume-meta" hidden></div><div class="hero-actions"><button id="resume-project" class="button primary" type="button" hidden>Tiếp tục vẽ <span aria-hidden="true">→</span></button><button id="hero-create" type="button" class="button primary" disabled><span data-icon="plus"></span> Tạo truyện</button><button id="import-package" class="button quiet" type="button">Mở gói dự án</button><input id="package-file" type="file" accept=".json" hidden><button id="hero-folder" hidden class="button quiet" type="button" disabled><span data-icon="folder"></span> Tạo thư mục</button></div></div>
@@ -40,11 +40,12 @@
 
   <div id="editor" class="studio" hidden>
     <header class="topbar">
-      <button id="show-home" class="button home-link" type="button" title="Về danh sách truyện"><span class="brand-mark" aria-hidden="true"></span><span>Dự án</span></button>
+      <button id="show-home" class="button home-link" type="button" title="Về danh sách truyện" aria-label="Về danh sách truyện"><span class="brand-mark" aria-hidden="true"></span><span>Dự án</span></button>
       <div class="header-divider"></div>
       <button id="projects-button" class="button project-button" type="button" aria-haspopup="dialog" title="Đổi tên dự án"><span class="project-identity"><span id="project-title">Dự án</span><small id="work-context">Đang làm</small></span><span data-icon="down"></span></button>
       <button id="save-now" class="button save-button" type="button" title="Lưu thay đổi (⌘/Ctrl+S)">Lưu</button><span id="save-status" class="save-status" role="status"><i class="online-dot"></i><span>Đang mở…</span></span>
       <div class="top-actions">
+        <details id="editor-language" class="language-picker" data-language></details>
         <div class="history"><button id="undo" class="icon-button" type="button" title="Hoàn tác (⌘/Ctrl+Z)" aria-label="Hoàn tác" disabled><span data-icon="undo"></span></button><button id="redo" class="icon-button" type="button" title="Làm lại (⌘/Ctrl+Shift+Z)" aria-label="Làm lại" disabled><span data-icon="redo"></span></button></div>
         <button id="export" class="button primary" type="button" disabled><span data-icon="export"></span> Xuất truyện</button>
       </div>

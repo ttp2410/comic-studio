@@ -1,3 +1,4 @@
+import { t } from './i18n.js';
 const enc = new TextEncoder();
 export function zipStore(files) {
   const local=[],central=[]; let offset=0;
@@ -30,5 +31,5 @@ export function rasterPdf(images) {
 export function download(blob,name) { const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000); }
 export function selectedPageIndexes(expression,total) {
   if (!expression.trim()) return Array.from({length:total},(_,i)=>i);
-  const result=new Set();for(const token of expression.split(',')){const m=/^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(token);if(!m)throw Error('Nhập trang dạng 1,3-5.');const a=+m[1],b=+(m[2]||m[1]);if(a<1||b<a||b>total)throw Error('Phạm vi trang không hợp lệ.');for(let i=a;i<=b;i++)result.add(i-1);}return [...result].sort((a,b)=>a-b);
+  const result=new Set();for(const token of expression.split(',')){const m=/^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(token);if(!m)throw Error(t("Nhập trang dạng 1,3-5."));const a=+m[1],b=+(m[2]||m[1]);if(a<1||b<a||b>total)throw Error(t("Phạm vi trang không hợp lệ."));for(let i=a;i<=b;i++)result.add(i-1);}return [...result].sort((a,b)=>a-b);
 }

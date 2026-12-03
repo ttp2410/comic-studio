@@ -1,6 +1,8 @@
+import { bindStaticCopy, currentLanguage, formatDate, relativeTime, setLanguage, t } from './i18n.js';
 import { installStudio } from './studio.js';
 import {zipStore,rasterPdf,selectedPageIndexes} from './exports.js';
-import { icon } from './icons.js';
+import { icon, languageFlag } from './icons.js';
+import { uid } from './ids.js';
 import { fonts, drawPage, drawBubble, includesPoint, localPoint, bubbleStyles } from './drawing.js';
 import { WIDTH, HEIGHT, layouts, clamp, geometry, panelPath, spacingOf, dividerValues, adjustedDivider, adjustedSpacing, frameBorder, splitCells, pageSize, pageSizes, resizePage } from './geometry.js';
 
@@ -27,7 +29,6 @@ const supported = new Map([['png', 'png'], ['jpg', 'jpeg'], ['jpeg', 'jpeg'], ['
 const assetMime = 'application/x-comic-asset';
 const layoutMime = 'application/x-comic-layout';
 const bubbleMime = 'application/x-comic-bubble';
-const formatDate = new Intl.DateTimeFormat('vi-VN', { dateStyle: 'medium', timeStyle:'short' });
 let canOpenFolder = false;
 let currentFolder = null;
 let folders = [];
@@ -60,11 +61,36 @@ let past = [];
 let future = [];
 let drawFrame;
 
+const translateStatic = bindStaticCopy(document.documentElement);
+const languageControls = document.querySelectorAll('[data-language]');
+const languageNames = { en: 'English', vi: 'Tiếng Việt' };
+for (const control of languageControls) {
+  control.innerHTML = `<summary class="language-trigger"><span class="language-current"></span>${icon('down', 13)}</summary>
+    <div class="language-options" role="group">${Object.entries(languageNames).map(([code, name]) =>
+      `<button type="button" data-locale="${code}" lang="${code}">${languageFlag(code)}<span>${name}</span>${icon('check', 14)}</button>`
+    ).join('')}</div>`;
+}
+
+function updateLanguageControls() {
+  const language = currentLanguage();
+  document.documentElement.lang = language;
+  translateStatic();
+  for (const control of languageControls) {
+    const trigger = control.querySelector('summary');
+    trigger.setAttribute('aria-label', `${t("Ngôn ngữ")}: ${languageNames[language]}`);
+    control.querySelector('.language-current').innerHTML = `${languageFlag(language)}<span>${language.toUpperCase()}</span>`;
+    control.querySelector('.language-options').setAttribute('aria-label', t("Ngôn ngữ"));
+    for (const option of control.querySelectorAll('[data-locale]')) {
+      option.setAttribute('aria-pressed', option.dataset.locale === language);
+    }
+  }
+}
+updateLanguageControls();
+
 for (const entry of document.querySelectorAll('[data-icon]')) entry.innerHTML = icon(entry.dataset.icon);
 
 const number = (value) => String(value).padStart(2, '0');
-const nameOfPage = (index) => `Trang ${number(index + 1)}`;
-const uid = () => crypto.randomUUID();
+const nameOfPage = (index) => t("Trang {0}", number(index + 1));
 const escapeHtml = (value) => String(value).normalize("NFC").replace(/[&<>"']/g, (char) => (
   { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]
 ));
@@ -84,7 +110,7 @@ async function api(path, { method = 'GET', json, body, keepalive = false } = {})
   }
   const response = await fetch(path, { method, headers, body, keepalive });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || 'Không thể hoàn tất thao tác.');
+  if (!response.ok) throw new Error(t(result.error || "Không thể hoàn tất thao tác."));
   return result;
 }
 
@@ -97,24 +123,26 @@ function toast(message) {
 
 function timeAgo(value) {
   const date=new Date(value),seconds=Math.max(0,Math.floor((Date.now()-date.getTime())/1000));
-  if(!Number.isFinite(seconds))return 'chưa rõ thời điểm';
-  if(seconds<10)return 'vừa xong';
-  if(seconds<60)return `${seconds} giây trước`;
-  if(seconds<3600)return `${Math.floor(seconds/60)} phút trước`;
-  if(seconds<86400)return `${Math.floor(seconds/3600)} giờ trước`;
-  if(seconds<604800)return `${Math.floor(seconds/86400)} ngày trước`;
-  return formatDate.format(date);
+  if(!Number.isFinite(seconds))return t("chưa rõ thời điểm");
+  if(seconds<10)return t("vừa xong");
+  if(seconds<60)return relativeTime(-seconds, 'second');
+  if(seconds<3600)return relativeTime(-Math.floor(seconds/60), 'minute');
+  if(seconds<86400)return relativeTime(-Math.floor(seconds/3600), 'hour');
+  if(seconds<604800)return relativeTime(-Math.floor(seconds/86400), 'day');
+  return formatDate(date);
 }
 function refreshTimes(){
   const indicator=$('save-status');
-  if(project&&!indicator.dataset.state){indicator.lastElementChild.textContent=`Đã lưu ${timeAgo(project.updatedAt)}`;indicator.title=`Lưu trên máy lúc ${formatDate.format(new Date(project.updatedAt))}`;}
-  for(const node of document.querySelectorAll('[data-saved-at]'))node.textContent=`Lưu ${timeAgo(node.dataset.savedAt)}`;
+  if(project&&!indicator.dataset.state){indicator.lastElementChild.textContent=t("Đã lưu {0}", timeAgo(project.updatedAt));indicator.title=t("Lưu trên máy lúc {0}", formatDate(new Date(project.updatedAt)));}
+  for(const node of document.querySelectorAll('[data-saved-at]'))node.textContent=t("Lưu {0}", timeAgo(node.dataset.savedAt));
 }
+let saveMessage = 'Đang mở…';
 function status(message, state = '') {
+  saveMessage = message;
   const indicator = $('save-status');
   indicator.dataset.state = state;
-  indicator.lastElementChild.textContent = message;
-  indicator.title=state==='error'?'Thay đổi chưa được lưu thành công. Bấm Lưu để thử lại.':state==='working'?'Đang ghi thay đổi lên máy.':'';
+  indicator.lastElementChild.textContent = t(message);
+  indicator.title=state==='error'?t("Thay đổi chưa được lưu thành công. Bấm Lưu để thử lại."):state==='working'?t("Đang ghi thay đổi lên máy."):'';
   $('save-now').disabled=state==='working';
   refreshTimes();
 }
@@ -124,7 +152,7 @@ async function flushSave() {
   clearTimeout(saveTimer);
   if (saveInFlight) return saveInFlight;
   if (!project || savedRevision === revision) return;
-  status('Đang lưu…', 'working');
+  status("Đang lưu…", 'working');
   saveInFlight = (async () => {
     while (savedRevision !== revision) {
       const sentRevision = revision;
@@ -137,9 +165,9 @@ async function flushSave() {
   })();
   try {
     await saveInFlight;
-    status('Đã lưu');
+    status("Đã lưu");
   } catch (error) {
-    status('Lưu chưa thành công', 'error');
+    status("Lưu chưa thành công", 'error');
     throw error;
   } finally {
     saveInFlight = null;
@@ -149,7 +177,7 @@ async function flushSave() {
 function scheduleSave() {
   revision += 1;
   try{localStorage.setItem('comic-draft-'+project.id,JSON.stringify({at:Date.now(),project}));}catch{}
-  status('Đang lưu…', 'working');
+  status("Đang lưu…", 'working');
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => { flushSave().catch((error) => toast(error.message)); }, 230);
 }
@@ -213,7 +241,7 @@ function loadAssetImage(asset, variant) {
   if (variant === 'preview') image.fetchPriority = 'high';
   const ready = new Promise((resolve, reject) => {
     image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error(`Không thể đọc ảnh “${asset.state}”.`));
+    image.onerror = () => reject(new Error(t("Không thể đọc ảnh “{0}”.", asset.state)));
   });
   image.src = assetUrl(asset, variant);
   return { image, ready };
@@ -312,19 +340,19 @@ function drawThumbnails() {
 function renderPages() {
   const index = project.pages.findIndex(entry => entry.id === activePage);
   $('page-heading').textContent = nameOfPage(index);
-  $('work-context').textContent=`${page().status==='done'?'Hoàn tất':'Đang làm'} · ${nameOfPage(index)}${page().name?' · '+page().name:''}`;
+  $('work-context').textContent=`${page().status==='done'?t("Hoàn tất"):t("Đang làm")} · ${nameOfPage(index)}${page().name?' · '+page().name:''}`;
   $('new-page').disabled = project.pages.length >= maxPages;
   $('copy-page').disabled = project.pages.length >= maxPages;
   $('delete-page').disabled = project.pages.length <= 1;
   $('previous-sheet').disabled = $('page-up').disabled = index === 0;
   $('next-sheet').disabled = $('page-down').disabled = index === project.pages.length - 1;
   $('page-menu-title').textContent = nameOfPage(index);
-  const key = project.pages.map(entry => entry.id+entry.name+entry.status+pageSize(entry).label).join(',');
+  const key = project.pages.map(entry => entry.id+entry.name+entry.status+entry.size).join(',');
   if (key !== pageListKey) {
     pageObserver.disconnect();
     visiblePages.clear();
     $('board').innerHTML = project.pages.map((entry, position) =>
-      `<article class="page-sheet" data-sheet="${entry.id}" style="--sheet-width:${pageSize(entry).width}px;--sheet-height:${pageSize(entry).height}px"><button type="button" class="sheet-label" data-open-page="${entry.id}" aria-pressed="false">${nameOfPage(position)}${entry.name ? ` · ${escapeHtml(entry.name)}` : ''}${entry.status === 'done' ? ' ✓' : ''}</button><canvas width="1" height="1" tabindex="0" aria-label="${nameOfPage(position)} — bấm để chỉnh sửa"></canvas></article>`).join('');
+      `<article class="page-sheet" data-sheet="${entry.id}" style="--sheet-width:${pageSize(entry).width}px;--sheet-height:${pageSize(entry).height}px"><button type="button" class="sheet-label" data-open-page="${entry.id}" aria-pressed="false">${nameOfPage(position)}${entry.name ? ` · ${escapeHtml(entry.name)}` : ''}${entry.status === 'done' ? ' ✓' : ''}</button><canvas width="1" height="1" tabindex="0" aria-label="${t("{0} — bấm để chỉnh sửa", nameOfPage(position))}"></canvas></article>`).join('');
     $('page-jump').innerHTML = project.pages.map((entry, i) => `<option value="${entry.id}">${nameOfPage(i)} / ${project.pages.length}</option>`).join('');
     for (const sheet of $('board').children) pageObserver.observe(sheet);
     pageListKey = key;
@@ -351,6 +379,16 @@ function renderPages() {
   }
   updatePageScale();
   drawThumbnails();
+}
+
+function translatePageList() {
+  for (const [index, sheet] of Array.from($('board').children).entries()) {
+    const entry = project.pages[index];
+    const label = nameOfPage(index);
+    sheet.querySelector('.sheet-label').textContent = label + (entry.name ? ` · ${entry.name}` : '') + (entry.status === 'done' ? ' ✓' : '');
+    sheet.querySelector('canvas').setAttribute('aria-label', t("{0} — bấm để chỉnh sửa", label));
+    $('page-jump').options[index].textContent = `${label} / ${project.pages.length}`;
+  }
 }
 
 function focusPage(id, scroll = true) {
@@ -414,14 +452,14 @@ function renderAssets() {
   const list = $('asset-list');
   if (!grouped.size) {
     list.innerHTML = query
-      ? '<div class="empty"><strong>Không tìm thấy ảnh</strong></div>'
-      : `<div class="empty"><span class="empty-icon">${icon('image', 21)}</span><strong>Thư viện đang trống</strong><p>Nhập thư mục nhân vật để kéo ảnh vào trang.</p></div>`;
+      ? `<div class="empty"><strong>${t("Không tìm thấy ảnh")}</strong></div>`
+      : `<div class="empty"><span class="empty-icon">${icon('image', 21)}</span><strong>${t("Thư viện đang trống")}</strong><p>${t("Nhập thư mục nhân vật để kéo ảnh vào trang.")}</p></div>`;
     return;
   }
   const scroll = list.scrollTop;
   list.innerHTML = Array.from(grouped, ([character, entries]) => `
     <section class="asset-group"><h3>${escapeHtml(character)}</h3><div class="asset-grid">
-      ${entries.map((asset) => `<button class="asset-card" type="button" draggable="true" data-asset="${asset.id}" title="${escapeHtml(`${asset.state} · Bấm để đặt vào khung đang chọn`)}"><img src="${assetUrl(asset, 'thumb')}" alt="" loading="lazy" decoding="async" fetchpriority="low" draggable="false"><span>${escapeHtml(asset.state)}</span></button>`).join('')}
+      ${entries.map((asset) => `<button class="asset-card" type="button" draggable="true" data-asset="${asset.id}" title="${escapeHtml(t("{0} · Bấm để đặt vào khung đang chọn", asset.state))}"><img src="${assetUrl(asset, 'thumb')}" alt="" loading="lazy" decoding="async" fetchpriority="low" draggable="false"><span>${escapeHtml(asset.state)}</span></button>`).join('')}
     </div></section>`).join('');
   list.scrollTop = scroll;
 }
@@ -471,7 +509,7 @@ function initPresets() {
     const style = button.dataset.bubble;
     const preset = bubbleStyles[style];
     drawBubble(button.querySelector('canvas').getContext('2d'), {
-      x: 16, y: 15, w: 128, h: 74, style, text: preset.text || (style === 'sfx' ? 'RẦM!' : 'Xin chào!'),
+      x: 16, y: 15, w: 128, h: 74, style, text: preset.text || (style === 'sfx' ? t("RẦM!") : t("Xin chào!")),
       font: preset.font, fontSize: preset.tag ? 17 : 24, stroke: preset.stroke ?? 2, bold: preset.bold ?? true,
       italic: preset.italic, tail: preset.tag ? 'none' : 'right', fill: preset.fill, color: preset.color || (style === 'sfx' ? '#fff' : '#192d30')
     });
@@ -504,9 +542,9 @@ function action(name, symbol, label, pressed) {
   return `<button type="button" class="button outlined" data-action="${name}" ${pressed === undefined ? '' : `aria-pressed="${pressed}"`}>${icon(symbol)}${label}</button>`;
 }
 
-const bubbleLabels = Object.fromEntries(Object.entries(bubbleStyles).map(([key, entry]) => [key, entry.name]));
-const fontLabels = Object.fromEntries(Object.entries(fonts).filter(([key]) => ['hand','handcaps','nunito','vietnam','roboto'].includes(key)).map(([key, entry]) => [key, entry.name]));
-const borderLabels = {solid:'Nét liền',dashed:'Nét đứt',dotted:'Nét chấm','hand-drawn':'Vẽ tay',none:'Không viền'};
+const bubbleLabels = () => Object.fromEntries(Object.entries(bubbleStyles).map(([key, entry]) => [key, entry.name]));
+const fontLabels = () => Object.fromEntries(Object.entries(fonts).filter(([key]) => ['hand','handcaps','nunito','vietnam','roboto'].includes(key)).map(([key, entry]) => [key, entry.name]));
+const borderLabels = () => ({solid:t("Nét liền"),dashed:t("Nét đứt"),dotted:t("Nét chấm"),'hand-drawn':t("Vẽ tay"),none:t("Không viền")});
 const borderKeys = ['borderColor', 'borderWidth', 'borderStyle'];
 const rangeNumber = (min, max, step = 1) => `type="number" min="${min}" max="${max}" step="${step}"`;
 
@@ -515,12 +553,12 @@ function renderLayers() {
   const entries = [...page().items.filter(item => item.background && !item.free),
     ...page().items.filter(item => !item.background && !item.free), ...page().items.filter(item => item.free)].reverse();
   $('layer-list').innerHTML = entries.length ? entries.map(item => {
-    const name = item.type === 'bubble' ? item.text || 'Lời thoại' : assetOf(item.asset)?.state || 'Ảnh';
+    const name = item.type === 'bubble' ? item.text || t("Lời thoại") : assetOf(item.asset)?.state || t("Ảnh");
     return `<div class="layer-row ${item.hidden ? 'layer-hidden' : ''}" data-layer="${item.id}" data-selected="${selection === item.id}">
-      <button type="button" class="layer-select" data-select-layer="${item.id}" aria-pressed="${selection === item.id}">${icon(item.type === 'bubble' ? 'bubble' : 'image', 15)}<span>${escapeHtml(name)}</span><small>${item.background ? 'Nền' : item.free ? 'Trang' : 'K' + (item.panel + 1)}</small></button>
-      <button type="button" class="layer-control" data-layer-action="hidden" aria-label="${item.hidden ? 'Hiện' : 'Ẩn'} ${escapeHtml(name)}" title="${item.hidden ? 'Hiện lớp' : 'Ẩn lớp'}">${icon(item.hidden ? 'eyeOff' : 'eye', 14)}</button>
-      <button type="button" class="layer-control" data-layer-action="locked" aria-label="${item.locked ? 'Mở khóa' : 'Khóa'} ${escapeHtml(name)}" title="${item.locked ? 'Mở khóa' : 'Khóa vị trí'}">${icon(item.locked ? 'lock' : 'unlock', 14)}</button></div>`;
-  }).join('') : '<p class="muted">Thêm ảnh hoặc lời thoại để bắt đầu.</p>';
+      <button type="button" class="layer-select" data-select-layer="${item.id}" aria-pressed="${selection === item.id}">${icon(item.type === 'bubble' ? 'bubble' : 'image', 15)}<span>${escapeHtml(name)}</span><small>${item.background ? t("Nền") : item.free ? t("Trang") : 'K' + (item.panel + 1)}</small></button>
+      <button type="button" class="layer-control" data-layer-action="hidden" aria-label="${item.hidden ? t("Hiện") : t("Ẩn")} ${escapeHtml(name)}" title="${item.hidden ? t("Hiện lớp") : t("Ẩn lớp")}">${icon(item.hidden ? 'eyeOff' : 'eye', 14)}</button>
+      <button type="button" class="layer-control" data-layer-action="locked" aria-label="${item.locked ? t("Mở khóa") : t("Khóa")} ${escapeHtml(name)}" title="${item.locked ? t("Mở khóa") : t("Khóa vị trí")}">${icon(item.locked ? 'lock' : 'unlock', 14)}</button></div>`;
+  }).join('') : `<p class="muted">${t("Thêm ảnh hoặc lời thoại để bắt đầu.")}</p>`;
 }
 $('layer-list').addEventListener('click', event => {
   const id = event.target.closest('[data-layer]')?.dataset.layer;
@@ -540,12 +578,12 @@ $('layer-list').addEventListener('click', event => {
 
 function opacityField(item, key = 'opacity') {
   const value = item.opacity ?? 100;
-  return `<label class="field opacity-field"><span>Độ mờ <output data-output="${key}">${value}%</output></span>
-    <input type="range" data-field="${key}" aria-label="Độ mờ" min="0" max="100" step="1" value="${value}"></label>`;
+  return `<label class="field opacity-field"><span>${t("Độ mờ")} <output data-output="${key}">${value}%</output></span>
+    <input type="range" data-field="${key}" aria-label="${t("Độ mờ")}" min="0" max="100" step="1" value="${value}"></label>`;
 }
 
 function fold(title, content, initiallyOpen = false) {
-  return `<details class="property-group" ${(foldState.get(title) ?? initiallyOpen) ? 'open' : ''}><summary>${title}</summary><div class="property-content">${content}</div></details>`;
+  return `<details class="property-group" data-group="${title}" ${(foldState.get(title) ?? initiallyOpen) ? 'open' : ''}><summary>${t(title)}</summary><div class="property-content">${content}</div></details>`;
 }
 
 function renderInspector() {
@@ -562,65 +600,66 @@ function renderInspector() {
     const pageBorder = frameBorder(current, -1);
     const background = current.items.find(item => item.background && item.panel === selectedPanel && !item.free);
     const size = pageSize(current);
-    const pageFields = `<div class="inspector-actions">${action('pageSize', 'fit', `Kích thước · ${size.width} × ${size.height}`)}</div><div class="fields">${input('spacing', 'Lề và khe (px)', spacingOf(current), rangeNumber(0, 80, .1))}
-      ${input('pageRadius', 'Bo trang (px)', current.radius ?? 0, rangeNumber(0, 160))}</div>
-      <p class="property-caption">Viền mặc định · Khung chỉnh riêng sẽ giữ kiểu riêng.</p>
-      <div class="fields">${input('pageBorderColor', 'Màu viền chung', pageBorder.borderColor, 'type="color"')}${input('pageBorderWidth', 'Độ dày chung (px)', pageBorder.borderWidth, rangeNumber(0,32,.5))}</div>
-      ${select('pageBorderStyle', 'Kiểu viền chung', pageBorder.borderStyle, borderLabels)}
-      <div class="inspector-actions">${action('showLayouts', 'layouts', 'Chọn bố cục')}${action('editLayout', 'cursor', 'Chỉnh khung', tool === 'layout')}</div>`;
-    titleNode.textContent = guide ? 'Đường chia' : frame ? `Khung ${selectedPanel + 1}` : 'Trang truyện';
+    const pageFields = `<div class="inspector-actions">${action('pageSize', 'fit', t("Kích thước · {0} × {1}", size.width, size.height))}</div><div class="fields">${input('spacing', t("Lề và khe (px)"), spacingOf(current), rangeNumber(0, 80, .1))}
+      ${input('pageRadius', t("Bo trang (px)"), current.radius ?? 0, rangeNumber(0, 160))}</div>
+      <p class="property-caption">${t("Viền mặc định · Khung chỉnh riêng sẽ giữ kiểu riêng.")}</p>
+      <div class="fields">${input('pageBorderColor', t("Màu viền chung"), pageBorder.borderColor, 'type="color"')}${input('pageBorderWidth', t("Độ dày chung (px)"), pageBorder.borderWidth, rangeNumber(0,32,.5))}</div>
+      ${select('pageBorderStyle', t("Kiểu viền chung"), pageBorder.borderStyle, borderLabels())}
+      <div class="inspector-actions">${action('showLayouts', 'layouts', t("Chọn bố cục"))}${action('editLayout', 'cursor', t("Chỉnh khung"), tool === 'layout')}</div>`;
+    titleNode.textContent = guide ? t("Đường chia") : frame ? t("Khung {0}", selectedPanel + 1) : t("Trang truyện");
     if (guide) {
       const pair = dividerValues(current, guide);
-      inspector.innerHTML = `<p class="selection-note">Kéo hai đầu để tạo độ xéo. Kéo nút giữa để dời đường chia.</p>
-        <div class="fields">${input('dividerStart', guide.axis === 'x' ? 'Đầu trên (%)' : 'Đầu trái (%)', Math.round(pair[0] * 100), rangeNumber(6, 94))}
-        ${input('dividerEnd', guide.axis === 'x' ? 'Đầu dưới (%)' : 'Đầu phải (%)', Math.round(pair[1] * 100), rangeNumber(6, 94))}</div>
-        <div class="inspector-actions">${action('straighten', 'layouts', 'Làm thẳng')}${action('resetDivider', 'undo', 'Theo mẫu')}</div>
-        ${fold('Thiết lập trang', pageFields)}`;
+      inspector.innerHTML = `<p class="selection-note">${t("Kéo hai đầu để tạo độ xéo. Kéo nút giữa để dời đường chia.")}</p>
+        <div class="fields">${input('dividerStart', guide.axis === 'x' ? t("Đầu trên (%)") : t("Đầu trái (%)"), Math.round(pair[0] * 100), rangeNumber(6, 94))}
+        ${input('dividerEnd', guide.axis === 'x' ? t("Đầu dưới (%)") : t("Đầu phải (%)"), Math.round(pair[1] * 100), rangeNumber(6, 94))}</div>
+        <div class="inspector-actions">${action('straighten', 'layouts', t("Làm thẳng"))}${action('resetDivider', 'undo', t("Theo mẫu"))}</div>
+        ${fold("Thiết lập trang", pageFields)}`;
       return;
     }
     if (!frame) {
-      inspector.innerHTML = `<p class="selection-note">Chọn một khung, ảnh hoặc lời thoại trên trang để chỉnh sửa.</p>${pageFields}`;
+      inspector.innerHTML = `<p class="selection-note">${t("Chọn một khung, ảnh hoặc lời thoại trên trang để chỉnh sửa.")}</p>${pageFields}`;
       return;
     }
     inspector.innerHTML = `<section class="insp-block">
-      <div class="frame-actions">${action('background', 'image', background ? 'Thay ảnh nền' : 'Tải ảnh nền')}
-      ${action('backgroundLibrary', 'folder', 'Chọn từ thư viện')}
-      ${background ? action('selectBackground', 'sliders', 'Chỉnh ảnh nền')+action('cropBackground','fit','Dời / cắt ảnh nền') : ''}</div>
+      <div class="frame-actions">${action('background', 'image', background ? t("Thay ảnh nền") : t("Tải ảnh nền"))}
+      ${action('backgroundLibrary', 'folder', t("Chọn từ thư viện"))}
+      ${background ? action('selectBackground', 'sliders', t("Chỉnh ảnh nền"))+action('cropBackground','fit',t("Dời / cắt ảnh nền")) : ''}</div>
       ${background ? opacityField(background, 'backgroundOpacity') : ''}</section>
-      ${fold('Viền & nền khung', `<div class="fields">
-        ${input('panelBorderColor', 'Màu viền', border.borderColor, 'type="color"')}
-        ${input('panelBorderWidth', 'Độ dày viền (px)', border.borderWidth, rangeNumber(0,32,.5))}
-        ${input('panelFill', 'Màu nền', style?.fill || '#ffffff', 'type="color"')}
-        ${input('panelRadius', 'Bo góc (px)', style?.radius ?? current.radius ?? 0, rangeNumber(0,160))}</div>
-        ${select('panelBorderStyle', 'Kiểu viền', border.borderStyle, borderLabels)}
-        <div class="frame-actions compact-actions">${action('applyBorderToPage','check','Dùng viền này cho cả trang')}${action('inheritBorder','undo','Theo viền chung của trang')}
-        ${style?.radius !== undefined ? action('inheritRadius','undo','Theo bo trang') : ''}</div>`, true)}
-      ${fold('Thiết lập trang', pageFields)}`;
+      ${fold("Viền & nền khung", `<div class="fields">
+        ${input('panelBorderColor', t("Màu viền"), border.borderColor, 'type="color"')}
+        ${input('panelBorderWidth', t("Độ dày viền (px)"), border.borderWidth, rangeNumber(0,32,.5))}
+        ${input('panelFill', t("Màu nền"), style?.fill || '#ffffff', 'type="color"')}
+        ${input('panelRadius', t("Bo góc (px)"), style?.radius ?? current.radius ?? 0, rangeNumber(0,160))}</div>
+        ${select('panelBorderStyle', t("Kiểu viền"), border.borderStyle, borderLabels())}
+        <div class="frame-actions compact-actions">${action('applyBorderToPage','check',t("Dùng viền này cho cả trang"))}${action('inheritBorder','undo',t("Theo viền chung của trang"))}
+        ${style?.radius !== undefined ? action('inheritRadius','undo',t("Theo bo trang")) : ''}</div>`, true)}
+      ${fold("Thiết lập trang", pageFields)}`;
     return;
   }
-  titleNode.textContent = item.type === 'bubble' ? (bubbleStyles[item.style]?.tag ? 'Tag' : 'Lời thoại') : item.background ? 'Ảnh nền' : 'Ảnh';
+  titleNode.textContent = item.type === 'bubble' ? (bubbleStyles[item.style]?.tag ? 'Tag' : t("Lời thoại")) : item.background ? t("Ảnh nền") : t("Ảnh");
   const lockedSize = item.locked ? ' disabled' : '';
-  const sizes = `<p class="property-caption">${item.free ? 'Căn theo trang' : `Căn theo khung ${item.panel + 1}`} · Mũi tên: 1 px · Shift: 10 px</p><div class="alignment-controls">${['left','center','right','top','middle','bottom'].map((key,i)=>`<button type="button" class="icon-button outlined" data-align="${key}" title="${['Căn trái','Căn giữa ngang','Căn phải','Căn trên','Căn giữa dọc','Căn dưới'][i]}" aria-label="${['Căn trái','Căn giữa ngang','Căn phải','Căn trên','Căn giữa dọc','Căn dưới'][i]}" ${item.locked ? 'disabled' : ''}>${icon('align'+key)}</button>`).join('')}</div><div class="fields">${input('x','X (px)',Math.round(item.x),rangeNumber(-1800,1800) + lockedSize)}${input('y','Y (px)',Math.round(item.y),rangeNumber(-2400,2400) + lockedSize)}${input('w', 'Rộng (px)', Math.round(item.w), rangeNumber(25, 1800) + lockedSize)}${input('h', 'Cao (px)', Math.round(item.h), rangeNumber(25, 2400) + lockedSize)}</div>`;
-  const placement = select('placement', 'Hiển thị', item.free ? 'page' : 'frame', {page:'Tự do trên trang',frame:'Cắt theo khung'});
+  const sizes = `<p class="property-caption">${t("{0} · Mũi tên: 1 px · Shift: 10 px", item.free ? t("Căn theo trang") : t("Căn theo khung {0}", item.panel + 1))}</p><div class="alignment-controls">${['left','center','right','top','middle','bottom'].map((key,i)=>`<button type="button" class="icon-button outlined" data-align="${key}" title="${[t("Căn trái"),t("Căn giữa ngang"),t("Căn phải"),t("Căn trên"),t("Căn giữa dọc"),t("Căn dưới")][i]}" aria-label="${[t("Căn trái"),t("Căn giữa ngang"),t("Căn phải"),t("Căn trên"),t("Căn giữa dọc"),t("Căn dưới")][i]}" ${item.locked ? 'disabled' : ''}>${icon('align'+key)}</button>`).join('')}</div><div class="fields">${input('x','X (px)',Math.round(item.x),rangeNumber(-1800,1800) + lockedSize)}${input('y','Y (px)',Math.round(item.y),rangeNumber(-2400,2400) + lockedSize)}${input('w', t("Rộng (px)"), Math.round(item.w), rangeNumber(25, 1800) + lockedSize)}${input('h', t("Cao (px)"), Math.round(item.h), rangeNumber(25, 2400) + lockedSize)}</div>`;
+  const placement = select('placement', t("Hiển thị"), item.free ? 'page' : 'frame', {page:t("Tự do trên trang"),frame:t("Cắt theo khung")});
   if (item.type === 'bubble') {
-    const typography = `<div class="fields">${select('align', 'Căn chữ', item.align || 'center', {left:'Trái',center:'Giữa',right:'Phải'})}
-      ${input('textPadding','Lề chữ (px)',item.textPadding ?? 12,rangeNumber(0,100))}${input('lineHeight', 'Giãn dòng', item.lineHeight ?? 1.18, rangeNumber(.9, 2.5, .01))}</div>
-      <div class="inspector-actions">${action('bold', 'type', 'In đậm', Boolean(item.bold))}${action('italic', 'type', 'In nghiêng', Boolean(item.italic))}
-      ${action('autoFit', 'fit', 'Tự vừa chữ', item.autoFit !== false)}${action('defaultFont','type','Dùng font này cho thoại mới')}</div>`;
-    const appearance = `<div class="fields">${select('style', 'Mẫu thoại', item.style, bubbleLabels)}
-      ${input('radius','Bo góc (px)',item.radius ?? 18,rangeNumber(0,120))}${input('tailCurve','Độ cong đuôi',item.tailCurve ?? .5,rangeNumber(0,1,.05))}${select('tail', 'Đuôi', item.tail, {left:'Trái',center:'Giữa',right:'Phải',none:'Không đuôi'})}
-      ${input('color', 'Màu chữ', item.color || '#142025', 'type="color"')}${input('fill', 'Màu nền', item.fill || '#ffffff', 'type="color"')}
-      ${input('outline', 'Màu viền', item.outline || '#142025', 'type="color"')}${input('stroke', 'Viền (px)', item.stroke ?? 4, rangeNumber(0, 24))}</div>${opacityField(item)}`;
-    inspector.innerHTML = `${field('text', 'Nội dung', `<textarea FIELD maxlength="1000" rows="3" placeholder="Viết lời thoại…">${escapeHtml(item.text)}</textarea>`)}
-      <div class="fields">${select('font', 'Font', item.font, {...fontLabels, ...(!fontLabels[item.font] && fonts[item.font] ? {[item.font]: fonts[item.font].name + ' · Font cũ'} : {})})}${input('fontSize', 'Cỡ chữ', item.fontSize || 32, rangeNumber(10,160))}</div><div class="font-sample" style="font-family:${escapeHtml((fonts[item.font] || fonts.hand).css)}">Tiếng Việt — Ắ Ề Ỡ Ự · Một ngày mới!</div>${isDialogue(item) ? `<div class="inspector-actions">${action('applyDialogueFont','type','Áp dụng font cho toàn bộ thoại')}</div>` : ''}
-      ${`<div class="placement-switch" role="group" aria-label="Phạm vi lời thoại">${action('speechFree','pages','Ra ngoài khung',Boolean(item.free))}${action('speechClip','panel','Cắt trong khung',!item.free)}</div>`}<p class="property-caption">Tự do: vượt khung · Cắt: chỉ hiện bên trong khung ${item.panel+1}.</p><div class="rotation-row">${input('rotation','Góc xoay (°)',Math.round((item.rotation || 0)*10)/10,rangeNumber(-180,180,.1))}${action('rotateLeft','rotate','−15°')}${action('rotateRight','rotate','+15°')}${action('resetRotation','undo','0°')}</div>${fold('Căn chữ & kiểu chữ', typography)}${bubbleStyles[item.style]?.tag ? `<div class="fields">${input('fill','Màu tag',item.fill || '#ffffff','type="color"')}${input('color','Màu chữ',item.color || '#142025','type="color"')}${input('outline','Màu viền',item.outline || '#142025','type="color"')}${input('stroke','Độ dày viền (px)',item.stroke ?? 2,rangeNumber(0,24))}${item.style === 'tag' ? input('radius','Bo góc tag (px)',item.radius ?? 12,rangeNumber(0,120)) : ''}</div>` : fold('Bong bóng & màu sắc', appearance)}${fold('Vị trí & kích thước', sizes)}`;
+    const availableFonts = fontLabels();
+    const typography = `<div class="fields">${select('align', t("Căn chữ"), item.align || 'center', {left:t("Trái"),center:t("Giữa"),right:t("Phải")})}
+      ${input('textPadding',t("Lề chữ (px)"),item.textPadding ?? 12,rangeNumber(0,100))}${input('lineHeight', t("Giãn dòng"), item.lineHeight ?? 1.18, rangeNumber(.9, 2.5, .01))}</div>
+      <div class="inspector-actions">${action('bold', 'type', t("In đậm"), Boolean(item.bold))}${action('italic', 'type', t("In nghiêng"), Boolean(item.italic))}
+      ${action('autoFit', 'fit', t("Tự vừa chữ"), item.autoFit !== false)}${action('defaultFont','type',t("Dùng font này cho thoại mới"))}</div>`;
+    const appearance = `<div class="fields">${select('style', t("Mẫu thoại"), item.style, bubbleLabels())}
+      ${input('radius',t("Bo góc (px)"),item.radius ?? 18,rangeNumber(0,120))}${input('tailCurve',t("Độ cong đuôi"),item.tailCurve ?? .5,rangeNumber(0,1,.05))}${select('tail', t("Đuôi"), item.tail, {left:t("Trái"),center:t("Giữa"),right:t("Phải"),none:t("Không đuôi")})}
+      ${input('color', t("Màu chữ"), item.color || '#142025', 'type="color"')}${input('fill', t("Màu nền"), item.fill || '#ffffff', 'type="color"')}
+      ${input('outline', t("Màu viền"), item.outline || '#142025', 'type="color"')}${input('stroke', t("Viền (px)"), item.stroke ?? 4, rangeNumber(0, 24))}</div>${opacityField(item)}`;
+    inspector.innerHTML = `${field('text', t("Nội dung"), `<textarea FIELD maxlength="1000" rows="3" placeholder="${t("Viết lời thoại…")}">${escapeHtml(item.text)}</textarea>`)}
+      <div class="fields">${select('font', 'Font', item.font, {...availableFonts, ...(!availableFonts[item.font] && fonts[item.font] ? {[item.font]: fonts[item.font].name + t(" · Font cũ")} : {})})}${input('fontSize', t("Cỡ chữ"), item.fontSize || 32, rangeNumber(10,160))}</div><div class="font-sample" style="font-family:${escapeHtml((fonts[item.font] || fonts.hand).css)}">${t("Tiếng Việt — Ắ Ề Ỡ Ự · Một ngày mới!")}</div>${isDialogue(item) ? `<div class="inspector-actions">${action('applyDialogueFont','type',t("Áp dụng font cho toàn bộ thoại"))}</div>` : ''}
+      ${`<div class="placement-switch" role="group" aria-label="${t("Phạm vi lời thoại")}">${action('speechFree','pages',t("Ra ngoài khung"),Boolean(item.free))}${action('speechClip','panel',t("Cắt trong khung"),!item.free)}</div>`}<p class="property-caption">${t("Tự do: vượt khung · Cắt: chỉ hiện bên trong khung {0}.", item.panel+1)}</p><div class="rotation-row">${input('rotation',t("Góc xoay (°)"),Math.round((item.rotation || 0)*10)/10,rangeNumber(-180,180,.1))}${action('rotateLeft','rotate','−15°')}${action('rotateRight','rotate','+15°')}${action('resetRotation','undo','0°')}</div>${fold("Căn chữ & kiểu chữ", typography)}${bubbleStyles[item.style]?.tag ? `<div class="fields">${input('fill',t("Màu tag"),item.fill || '#ffffff','type="color"')}${input('color',t("Màu chữ"),item.color || '#142025','type="color"')}${input('outline',t("Màu viền"),item.outline || '#142025','type="color"')}${input('stroke',t("Độ dày viền (px)"),item.stroke ?? 2,rangeNumber(0,24))}${item.style === 'tag' ? input('radius',t("Bo góc tag (px)"),item.radius ?? 12,rangeNumber(0,120)) : ''}</div>` : fold("Bong bóng & màu sắc", appearance)}${fold("Vị trí & kích thước", sizes)}`;
   } else {
-    inspector.innerHTML = `<p class="selection-note">${escapeHtml(assetOf(item.asset)?.state || 'Ảnh trên trang')}</p>
-      <div class="frame-actions">${action('cover', 'fit', 'Phủ kín khung')}${action('contain', 'image', 'Vừa toàn bộ ảnh')}</div>
+    inspector.innerHTML = `<p class="selection-note">${escapeHtml(assetOf(item.asset)?.state || t("Ảnh trên trang"))}</p>
+      <div class="frame-actions">${action('cover', 'fit', t("Phủ kín khung"))}${action('contain', 'image', t("Vừa toàn bộ ảnh"))}</div>
       ${opacityField(item)}${placement}
-      <div class="inspector-actions">${action('flip', 'flip', 'Lật ngang')}${action('lock', item.locked ? 'lock' : 'unlock', item.locked ? 'Mở khóa' : 'Khóa vị trí', Boolean(item.locked))}</div>${fold('Vị trí & kích thước', sizes)}`;
+      <div class="inspector-actions">${action('flip', 'flip', t("Lật ngang"))}${action('lock', item.locked ? 'lock' : 'unlock', item.locked ? t("Mở khóa") : t("Khóa vị trí"), Boolean(item.locked))}</div>${fold("Vị trí & kích thước", sizes)}`;
   }
-  inspector.innerHTML += '<p class="context-tip">Chuột phải để nhân bản, sắp lớp hoặc xóa.</p>';
+  inspector.innerHTML += `<p class="context-tip">${t("Chuột phải để nhân bản, sắp lớp hoặc xóa.")}</p>`;
 }
 
 function render() {
@@ -655,11 +694,17 @@ function choosePage(id) {
   currentDivider = null;
 }
 
+function translateRecoveryNotice(note) {
+  note.children[0].textContent = t("Có bản nháp chưa lưu từ phiên trước.");
+  note.children[1].textContent = t("Khôi phục");
+  note.children[2].textContent = t("Bỏ bản nháp");
+}
+
 function openProject(next, navigate = true) {
   project = normalizeText(next);
   try{localStorage.setItem("comic-recent-project",project.id);}catch{}
   document.querySelector('.recovery-notice')?.remove();
-  try{const raw=localStorage.getItem('comic-draft-'+project.id);if(raw){const draft=JSON.parse(raw);if(draft.project?.id===project.id&&Array.isArray(draft.project.pages)){const note=document.createElement('div');note.className='recovery-notice';note.innerHTML='<span>Có bản nháp chưa lưu từ phiên trước.</span><button class="button primary">Khôi phục</button><button class="button outlined">Bỏ bản nháp</button>';document.body.append(note);note.querySelectorAll('button')[0].onclick=()=>{change(()=>{project.pages=draft.project.pages;project.assets=draft.project.assets;project.meta=draft.project.meta||{};project.title=draft.project.title;choosePage(project.pages[0].id);});renderAssets();note.remove();};note.querySelectorAll('button')[1].onclick=()=>{localStorage.removeItem('comic-draft-'+project.id);note.remove();};}}}catch{}
+  try{const raw=localStorage.getItem('comic-draft-'+project.id);if(raw){const draft=JSON.parse(raw);if(draft.project?.id===project.id&&Array.isArray(draft.project.pages)){const note=document.createElement('div');note.className='recovery-notice';note.innerHTML='<span></span><button class="button primary"></button><button class="button outlined"></button>';translateRecoveryNotice(note);document.body.append(note);note.querySelectorAll('button')[0].onclick=()=>{change(()=>{project.pages=draft.project.pages;project.assets=draft.project.assets;project.meta=draft.project.meta||{};project.title=draft.project.title;choosePage(project.pages[0].id);});renderAssets();note.remove();};note.querySelectorAll('button')[1].onclick=()=>{localStorage.removeItem('comic-draft-'+project.id);note.remove();};}}}catch{}
   pageListKey = '';
   let view;
   try { view = JSON.parse(localStorage.getItem('comic-view-' + project.id)); } catch {}
@@ -679,7 +724,7 @@ function openProject(next, navigate = true) {
   $('asset-search').value = '';
   renderAssets();
   render();
-  status('Đã lưu');
+  status("Đã lưu");
   if (autoFit) fitZoom();
   else {
     $('zoom-value').textContent = `${Math.round(zoom * 100)}%`;
@@ -723,7 +768,7 @@ function splitFrame(axis, ratio=.5, policy='fit') {
   const index = selectedPanel;
   if (!current || index == null) return;
   const cells = splitCells(current,index,axis,ratio);
-  if (!cells) { toast('Khung quá nhỏ để chia tiếp hoặc trang đã đủ 32 khung.'); return; }
+  if (!cells) { toast(t("Khung quá nhỏ để chia tiếp hoặc trang đã đủ 32 khung.")); return; }
   const before = frames()[index];
   change(() => {
     // Freeze inherited diagonal offsets before adopting custom cells.
@@ -757,7 +802,7 @@ function splitFrame(axis, ratio=.5, policy='fit') {
   });
   setTool('layout');
   renderInspector();
-  toast('Đã chia khung. Kéo đường chia hoặc hai đầu để chỉnh; ⌘/Ctrl+Z để hoàn tác.');
+  toast(t("Đã chia khung. Kéo đường chia hoặc hai đầu để chỉnh; ⌘/Ctrl+Z để hoàn tác."));
 }
 
 function addPage(copy = false) {
@@ -793,7 +838,7 @@ function removePage() {
     choosePage(project.pages[Math.min(index, project.pages.length - 1)].id);
   });
   scrollToPage();
-  toast('Đã xóa trang. Bạn có thể hoàn tác.');
+  toast(t("Đã xóa trang. Bạn có thể hoàn tác."));
 }
 
 function place(item) {
@@ -821,7 +866,7 @@ function addBubble(index = selectedPanel, style = 'modern', point) {
     id: uid(), type: 'bubble', panel: target, free: true, w, h,
     x: clamp((point?.x ?? panel.x + panel.w / 2) - w / 2, 0, WIDTH - w),
     y: clamp(point ? point.y - h / 2 : panel.y + Math.max(36/zoom, Math.min(45, panel.h * .12)), 0, HEIGHT - h),
-    text: preset.text || 'Nhập lời thoại…', style, rotation:0, stroke:preset.stroke ?? 3, tail:preset.tag ? 'none' : 'right', font: !preset.tag&&['modern','soft','oval','rounded','thought','whisper','shout'].includes(style)?(project.meta?.dialogueFont||'hand'):preset.font, lineHeight:1.28, fontSize: preset.tag ? 24 : style === 'sfx' ? 64 : 32,
+    text: preset.text || t("Nhập lời thoại…"), style, rotation:0, stroke:preset.stroke ?? 3, tail:preset.tag ? 'none' : 'right', font: !preset.tag&&['modern','soft','oval','rounded','thought','whisper','shout'].includes(style)?(project.meta?.dialogueFont||'hand'):preset.font, lineHeight:1.28, fontSize: preset.tag ? 24 : style === 'sfx' ? 64 : 32,
     bold: preset.bold ?? true, italic: preset.italic ?? false, color: preset.color || (style === 'sfx' ? '#ffffff' : '#142025'),
     fill: preset.fill || '#ffffff', align: preset.align || 'center'
   }));
@@ -916,7 +961,7 @@ $('page-size-form').addEventListener('submit', event => {
     all || entry.id === activePage ? resizePage(entry, sizeKey) : entry);
   const invalid = next.findIndex(entry => !entry);
   if (invalid >= 0) {
-    formMessage(event.currentTarget, `Bố cục trang ${invalid + 1} có khung quá nhỏ với tỉ lệ này.`);
+    formMessage(event.currentTarget, t("Bố cục trang {0} có khung quá nhỏ với tỉ lệ này.", invalid + 1));
     return;
   }
   if (next.some((entry, index) => entry !== project.pages[index])) {
@@ -946,9 +991,9 @@ const inspectorActions = {
       project.meta ??= {};
       project.meta.dialogueFont = font;
     });
-    toast(`Đã áp dụng ${fonts[font]?.name || font} cho ${count} lời thoại và đặt mặc định cho thoại mới. ⌘/Ctrl+Z để hoàn tác.`);
+    toast(t("Đã áp dụng {0} cho {1} lời thoại và đặt mặc định cho thoại mới. ⌘/Ctrl+Z để hoàn tác.", fonts[font]?.name || font, count));
   },
-  defaultFont:()=>{if(selected()?.type!=='bubble')return;change(()=>{project.meta??={};project.meta.dialogueFont=selected().font;});toast('Đã đặt font mặc định cho thoại mới trong truyện này.');},
+  defaultFont:()=>{if(selected()?.type!=='bubble')return;change(()=>{project.meta??={};project.meta.dialogueFont=selected().font;});toast(t("Đã đặt font mặc định cho thoại mới trong truyện này."));},
   speechFree: () => change(()=>{selected().free=true;}),
   speechClip: () => change(()=>{selected().free=false;}),
   rotateLeft: () => {if(selected() && !selected().locked) change(()=>{selected().rotation=clamp((selected().rotation || 0)-15,-180,180);});},
@@ -973,17 +1018,17 @@ const inspectorActions = {
     renderInspector();
     scheduleDraw();
   },
-  cropBackground: () => {const item=page().items.find(i=>i.background&&i.panel===selectedPanel&&!i.free);if(!item)return;change(()=>{item.locked=false;selection=item.id;});toast('Kéo ảnh để chọn vùng hiển thị; kéo góc để phóng ảnh. Khóa vị trí khi hoàn tất.');},
+  cropBackground: () => {const item=page().items.find(i=>i.background&&i.panel===selectedPanel&&!i.free);if(!item)return;change(()=>{item.locked=false;selection=item.id;});toast(t("Kéo ảnh để chọn vùng hiển thị; kéo góc để phóng ảnh. Khóa vị trí khi hoàn tất."));},
   background: () => {
     backgroundRequest = { projectId: project.id, pageId: activePage, panel: selectedPanel ?? 0 };
     $('background-file').click();
   },
   backgroundLibrary: () => {
     chooseView('assets');
-    toast('Bấm ảnh trong thư viện để đặt làm nền khung đang chọn.');
+    toast(t("Bấm ảnh trong thư viện để đặt làm nền khung đang chọn."));
     backgroundTarget = selectedPanel ?? 0;
     $('background-banner').hidden = false;
-    $('background-banner-text').textContent = `Chọn ảnh nền cho khung ${backgroundTarget + 1}`;
+    $('background-banner-text').textContent = t("Chọn ảnh nền cho khung {0}", backgroundTarget + 1);
   },
   cover: () => fitImage('cover'),
   contain: () => fitImage('contain'),
@@ -1110,7 +1155,7 @@ function changeInspectorValue(control, commit = true) {
       });
     }
     if (key === 'panelRadius' && current.panels?.[selectedPanel]?.radius !== undefined && !inspector.querySelector('[data-action="inheritRadius"]')) {
-      inspector.querySelector('.compact-actions').insertAdjacentHTML('beforeend', action('inheritRadius', 'undo', 'Theo bo trang'));
+      inspector.querySelector('.compact-actions').insertAdjacentHTML('beforeend', action('inheritRadius', 'undo', t("Theo bo trang")));
     }
   } else if (key === 'spacing') {
     value = adjustedSpacing(current, value);
@@ -1219,7 +1264,7 @@ function setTool(name) {
     $(`${key}-tool`).setAttribute('aria-pressed', key === tool);
   }
   $('canvas-hint-text').textContent = tool === 'layout'
-    ? 'Kéo giữa để dời · Kéo đầu để tạo độ xéo · G để hoàn tất' : tool === 'hand' ? 'Kéo để di chuyển vùng nhìn · V để trở lại chỉnh sửa' : 'Cuộn ngang để xem trang · Giữ Space + kéo để di chuyển';
+    ? t("Kéo giữa để dời · Kéo đầu để tạo độ xéo · G để hoàn tất") : tool === 'hand' ? t("Kéo để di chuyển vùng nhìn · V để trở lại chỉnh sửa") : t("Cuộn ngang để xem trang · Giữ Space + kéo để di chuyển");
   if (canvas) canvas.style.cursor = 'default';
   scheduleDraw();
 }
@@ -1669,15 +1714,15 @@ function prepareImport(input, isFolder) {
   const selectedFiles = input.files.length;
   input.value = '';
   if (!pendingImport.length) {
-    toast('Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG.');
+    toast(t("Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG."));
     return;
   }
   const root = pendingImport[0].path[0];
   const skipped = selectedFiles - pendingImport.length;
-  const description = skipped ? ` ${skipped} tệp có định dạng khác sẽ được bỏ qua.` : '';
+  const description = skipped ? t(" {0} tệp có định dạng khác sẽ được bỏ qua.", skipped) : '';
   $('import-description').textContent = isFolder
-    ? `${pendingImport.length} ảnh trong “${root || 'thư mục'}”. Để trống tên nếu muốn nhóm theo thư mục con.${description}`
-    : `${pendingImport.length} ảnh. Tên tệp sẽ dùng làm tên trạng thái.${description}`;
+    ? t("{0} ảnh trong “{1}”. Để trống tên nếu muốn nhóm theo thư mục con.{2}", pendingImport.length, root || t("thư mục"), description)
+    : t("{0} ảnh. Tên tệp sẽ dùng làm tên trạng thái.{1}", pendingImport.length, description);
   $('character-name').value = '';
   $('character-name').required = !isFolder;
   $('character-names').replaceChildren(...[...new Set(project.assets.map((asset) => asset.character))]
@@ -1728,9 +1773,9 @@ $('import-form').addEventListener('submit', async (event) => {
   let added = 0;
   try {
     for (const [index, entry] of pendingImport.entries()) {
-      $('import-description').textContent = `Đang nhập ảnh ${index + 1} / ${pendingImport.length}…`;
+      $('import-description').textContent = t("Đang nhập ảnh {0} / {1}…", index + 1, pendingImport.length);
       const { file, path, filename, extension } = entry;
-      const character = entered || friendlyName(path.length > 2 ? path[1] : path[0] || 'Nhân vật');
+      const character = entered || friendlyName(path.length > 2 ? path[1] : path[0] || t("Nhân vật"));
       const stateParts = path.slice(entered ? 1 : 2, -1).map(friendlyName);
       const state = [...stateParts, friendlyName(filename) || filename].filter(Boolean).join(' / ');
       const id = uid();
@@ -1741,7 +1786,7 @@ $('import-form').addEventListener('submit', async (event) => {
       }
       try {
         await api(`${endpoint}/assets/${key}`, { method: 'PUT', body: file });
-        project.assets.push({ id, key, character: character || 'Nhân vật', state });
+        project.assets.push({ id, key, character: character || t("Nhân vật"), state });
         added++;
       } catch {
         errors++;
@@ -1754,8 +1799,8 @@ $('import-form').addEventListener('submit', async (event) => {
     }
     $('import-dialog').close();
     toast(added
-      ? `Đã nhập ${added} ảnh.${errors ? ` ${errors} ảnh không nhập được.` : ''}`
-      : 'Không nhập được ảnh. Kiểm tra định dạng và dung lượng (tối đa 24 MB/ảnh).');
+      ? t("Đã nhập {0} ảnh.{1}", added, errors ? t(" {0} ảnh không nhập được.", errors) : '')
+      : t("Không nhập được ảnh. Kiểm tra định dạng và dung lượng (tối đa 24 MB/ảnh)."));
   } catch (error) {
     $('import-description').textContent = error.message;
   } finally {
@@ -1772,11 +1817,11 @@ function renderHome() {
   const active = folders.find(folder => folder.id === currentFolder);
   const visible = libraryProjects.filter(entry => Boolean(entry.trashed) === viewingTrash);
   const filtered = active && !viewingTrash ? visible.filter(entry => entry.folderId === active.id) : visible;
-  $('home-projects-heading').textContent = viewingTrash ? 'Thùng rác' : active ? active.name : 'Tất cả truyện';
+  $('home-projects-heading').textContent = viewingTrash ? t("Thùng rác") : active ? active.name : t("Tất cả truyện");
   document.querySelector('.home-hero').hidden = viewingTrash;
   document.querySelector('.home-templates').hidden = viewingTrash;
   $('trash-projects').setAttribute('aria-current', viewingTrash ? 'page' : 'false');
-  $('home-project-count').textContent = `${filtered.length} truyện`;
+  $('home-project-count').textContent = t("{0} truyện", filtered.length);
   $('folder-finder').hidden = !canOpenFolder || !active || viewingTrash;
   if (active || viewingTrash) $('all-projects').removeAttribute('aria-current');
   else $('all-projects').setAttribute('aria-current', 'page');
@@ -1787,24 +1832,24 @@ function renderHome() {
   const recent=filtered.find(entry=>entry.id===lastId)||filtered[0];
   $('resume-project').hidden=!recent;$('resume-meta').hidden=!recent;
   $('hero-create').classList.toggle('primary',!recent);$('hero-create').classList.toggle('outlined',Boolean(recent));
-  $('home-eyebrow').textContent=recent?(recent.completedPages===recent.pages?'DỰ ÁN ĐÃ HOÀN TẤT':'TIẾP TỤC ĐANG LÀM'):'KHÔNG GIAN SÁNG TÁC';
-  $('home-title').textContent=recent?recent.title:'Câu chuyện bắt đầu từ đây.';
-  $('home-description').textContent=recent?'Trở lại trang đang vẽ. Ý tưởng của bạn vẫn ở đây.':'Chọn bố cục, thêm nhân vật và kể câu chuyện theo cách của bạn.';
-  if(recent){$('resume-project').dataset.project=recent.id;$('resume-meta').innerHTML=`<span>${recent.pages} trang</span><span>${recent.completedPages||0}/${recent.pages} trang đánh dấu xong</span><time data-saved-at="${escapeHtml(recent.updatedAt)}" title="${escapeHtml(formatDate.format(new Date(recent.updatedAt)))}">Lưu ${timeAgo(recent.updatedAt)}</time>`;}
+  $('home-eyebrow').textContent=recent?(recent.completedPages===recent.pages?t("DỰ ÁN ĐÃ HOÀN TẤT"):t("TIẾP TỤC ĐANG LÀM")):t("KHÔNG GIAN SÁNG TÁC");
+  $('home-title').textContent=recent?recent.title:t("Câu chuyện bắt đầu từ đây.");
+  $('home-description').textContent=recent?t("Trở lại trang đang vẽ. Ý tưởng của bạn vẫn ở đây."):t("Chọn bố cục, thêm nhân vật và kể câu chuyện theo cách của bạn.");
+  if(recent){$('resume-project').dataset.project=recent.id;$('resume-meta').innerHTML=`<span>${t("{0} trang", recent.pages)}</span><span>${t("{0}/{1} trang đánh dấu xong", recent.completedPages||0, recent.pages)}</span><time data-saved-at="${escapeHtml(recent.updatedAt)}" title="${escapeHtml(formatDate(new Date(recent.updatedAt)))}">${t("Lưu {0}", timeAgo(recent.updatedAt))}</time>`;}
   const list = $('home-projects');
   if (!filtered.length) {
-    list.innerHTML = `<div class="empty-projects"><div><strong>${viewingTrash ? 'Thùng rác đang trống' : active ? 'Thư mục đang trống' : 'Chưa có truyện'}</strong>
-      <p>${viewingTrash ? 'Dự án đã xóa sẽ xuất hiện ở đây để khôi phục.' : active ? 'Tạo truyện để bắt đầu trong thư mục này.' : 'Tạo truyện hoặc chọn một bố cục bên dưới.'}</p></div>
-      <button type="button" class="button outlined" data-empty-create ${viewingTrash ? 'hidden' : ''}>${icon('plus', 16)} Tạo truyện</button></div>`;
+    list.innerHTML = `<div class="empty-projects"><div><strong>${viewingTrash ? t("Thùng rác đang trống") : active ? t("Thư mục đang trống") : t("Chưa có truyện")}</strong>
+      <p>${viewingTrash ? t("Dự án đã xóa sẽ xuất hiện ở đây để khôi phục.") : active ? t("Tạo truyện để bắt đầu trong thư mục này.") : t("Tạo truyện hoặc chọn một bố cục bên dưới.")}</p></div>
+      <button type="button" class="button outlined" data-empty-create ${viewingTrash ? 'hidden' : ''}>${icon('plus', 16)} ${t("Tạo truyện")}</button></div>`;
     return;
   }
   list.innerHTML = filtered.map(entry => {
     const updated = new Date(entry.updatedAt);
     const done=entry.completedPages||0;const complete=done===entry.pages;
-    const date=Number.isNaN(updated.valueOf())?'':formatDate.format(updated);
+    const date=Number.isNaN(updated.valueOf())?'':formatDate(updated);
     return `<div class="project-card"><button type="button" data-project="${entry.id}" class="project-tile" aria-label="${escapeHtml(entry.title)}">
       <span class="tile-preview"><canvas width="135" height="180" data-preview="${Object.hasOwn(layouts, entry.layout) ? entry.layout : 'classic'}" aria-hidden="true"></canvas></span>
-      <span class="tile-details"><span class="project-state ${complete?'complete':''}">${entry.trashed?'Trong thùng rác':complete?'Hoàn tất':'Đang làm'}</span><strong title="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</strong><small>${entry.pages} trang · ${done} trang đánh dấu xong</small><time data-saved-at="${escapeHtml(entry.updatedAt)}" title="${escapeHtml(date)}">Lưu ${timeAgo(entry.updatedAt)}</time></span></button><button type="button" class="project-more icon-button" data-project-menu="${entry.id}" aria-haspopup="menu" aria-label="Thao tác với ${escapeHtml(entry.title)}" title="Thao tác dự án">⋯</button></div>`;
+      <span class="tile-details"><span class="project-state ${complete?'complete':''}">${entry.trashed?t("Trong thùng rác"):complete?t("Hoàn tất"):t("Đang làm")}</span><strong title="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</strong><small>${t("{0} trang · {1} trang đánh dấu xong", entry.pages, done)}</small><time data-saved-at="${escapeHtml(entry.updatedAt)}" title="${escapeHtml(date)}">${t("Lưu {0}", timeAgo(entry.updatedAt))}</time></span></button><button type="button" class="project-more icon-button" data-project-menu="${entry.id}" aria-haspopup="menu" aria-label="${t("Thao tác với {0}", escapeHtml(entry.title))}" title="${t("Thao tác dự án")}">⋯</button></div>`;
   }).join('');
   paintLayoutPreviews(list);
 }
@@ -1833,7 +1878,7 @@ function formMessage(form, message) {
 function showCreate(layout = 'classic') {
   if (switching) return;
   $('create-title').value = '';
-  $('create-folder').innerHTML = '<option value="">Thư mục gốc</option>' + folders.map(folder =>
+  $('create-folder').innerHTML = `<option value="">${t("Thư mục gốc")}</option>` + folders.map(folder =>
     `<option value="${folder.id}">${escapeHtml(folder.name)}</option>`).join('');
   $('create-folder').value = currentFolder || '';
   $('create-layout').innerHTML = Object.entries(layouts).map(([key, item]) =>
@@ -2016,8 +2061,8 @@ function updateExportInfo() {
       const size = pageSize(project.pages[index]);
       return `${size.width * scale} × ${size.height * scale}`;
     }));
-    const summary = dimensions.size === 1 ? `${[...dimensions][0]} px` : 'Mỗi trang giữ kích thước riêng';
-    $('export-info').textContent = `${indexes.length} trang · ${summary}. Mỗi lần xuất sẽ tạo một thư mục mới.`;
+    const summary = dimensions.size === 1 ? `${[...dimensions][0]} px` : t("Mỗi trang giữ kích thước riêng");
+    $('export-info').textContent = t("{0} trang · {1}. Mỗi lần xuất sẽ tạo một thư mục mới.", indexes.length, summary);
   } catch (error) {
     $('export-info').textContent = error.message;
   }
@@ -2040,7 +2085,7 @@ function png(canvas) {
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (blob) resolve(blob);
-      else reject(new Error('Không thể tạo ảnh PNG.'));
+      else reject(new Error(t("Không thể tạo ảnh PNG.")));
     }, 'image/png');
   });
 }
@@ -2078,13 +2123,13 @@ async function exportPages() {
         output.width = width;
         output.height = height;
       }
-      $('export-info').textContent = `Đang xuất trang ${index + 1} / ${count}…`;
+      $('export-info').textContent = t("Đang xuất trang {0} / {1}…", index + 1, count);
       const ids = new Set(entry.items.filter(item => item.type === 'image' && !item.hidden).map(item => item.asset));
       const originals = new Map();
       try {
         for (const id of ids) {
           const asset = sourceAssets.get(id);
-          if (!asset) throw Error('Trang bị thiếu ảnh nguồn.');
+          if (!asset) throw Error(t("Trang bị thiếu ảnh nguồn."));
           const image = loadAssetImage(asset);
           originals.set(id, image);
           await image.ready;
@@ -2095,18 +2140,18 @@ async function exportPages() {
       }
       const blob=await png(output);
       await api(`${jobPath}/${index + 1}`, { method: 'PUT', body: blob });
-      if(format!=='png'){const source=format==='pdf'?await new Promise(resolve=>output.toBlob(resolve,'image/jpeg',.94)):blob;if(!source)throw Error('Không tạo được ảnh xuất.');const data=new Uint8Array(await source.arrayBuffer());documentBytes+=data.length;if(documentBytes>200*1024*1024)throw Error('Tài liệu quá lớn. Chia nhỏ phạm vi trang hoặc giảm độ phân giải.');documents.push({name:`trang-${String(index+1).padStart(3,'0')}.png`,data,width:output.width,height:output.height});}
+      if(format!=='png'){const source=format==='pdf'?await new Promise(resolve=>output.toBlob(resolve,'image/jpeg',.94)):blob;if(!source)throw Error(t("Không tạo được ảnh xuất."));const data=new Uint8Array(await source.arrayBuffer());documentBytes+=data.length;if(documentBytes>200*1024*1024)throw Error(t("Tài liệu quá lớn. Chia nhỏ phạm vi trang hoặc giảm độ phân giải."));documents.push({name:`trang-${String(index+1).padStart(3,'0')}.png`,data,width:output.width,height:output.height});}
       progress.value = index + 1;
     }
     if(format!=='png')await api(`${jobPath}/document/truyen.${format}`,{method:'PUT',body:format==='pdf'?rasterPdf(documents):zipStore(documents)});
     const result = await api(jobPath, { method: 'POST' });
     jobPath = null;
     lastExport = result.folder;
-    $('export-info').textContent = `Đã xuất ${result.count} trang PNG${format!=='png' ? ' và tệp '+format.toUpperCase() : ''}.`;
+    $('export-info').textContent = t("Đã xuất {0} trang PNG{1}.", result.count, format!=='png' ? t(" và tệp ")+format.toUpperCase() : '');
     $('export-path').textContent = lastExport;
     $('export-path').hidden = false;
     $('export-copy').hidden = false;
-    $('export-finder').hidden = !result.finder;
+    $('export-finder').hidden = !canOpenFolder || !result.finder;
     button.hidden = true;
   } catch (error) {
     if (jobPath) await api(jobPath, { method: 'DELETE' }).catch(() => {});
@@ -2125,13 +2170,13 @@ $('export-confirm').addEventListener('click', exportPages);
 $('export-copy').addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(lastExport);
-    $('export-info').textContent = 'Đã chép đường dẫn thư mục.';
+    $('export-info').textContent = t("Đã chép đường dẫn thư mục.");
   } catch {
     const range = document.createRange();
     range.selectNodeContents($('export-path'));
     window.getSelection()?.removeAllRanges();
     window.getSelection()?.addRange(range);
-    $('export-info').textContent = 'Đã chọn đường dẫn. Nhấn ⌘/Ctrl+C để chép.';
+    $('export-info').textContent = t("Đã chọn đường dẫn. Nhấn ⌘/Ctrl+C để chép.");
   }
 });
 $('export-finder').addEventListener('click', async () => {
@@ -2169,7 +2214,7 @@ async function init() {
     const id = /^#truyen\/([^/]+)$/.exec(window.location.hash)?.[1];
     if (id && libraryProjects.some(entry => entry.id === id && !entry.trashed)) await openFromHome(id, false);
   } catch (error) {
-    $('home-projects').innerHTML = `<p class="muted">${escapeHtml(error.message)} Hãy kiểm tra Comic Studio đang chạy rồi tải lại trang.</p>`;
+    $('home-projects').innerHTML = `<p class="muted">${t("{0} Hãy kiểm tra Comic Studio đang chạy rồi tải lại trang.", escapeHtml(error.message))}</p>`;
   } finally {
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
     if (project && !$('editor').hidden) { if (autoFit) fitZoom(); draw(); }
@@ -2226,19 +2271,19 @@ function openContextMenu(clientX, clientY, point, item, frameIndex) {
   const divider = '<div class="menu-divider" role="separator"></div>';
   let contents;
   if (item) {
-    contents = item.type === 'bubble' ? command('editText','type','Sửa lời thoại','↵')
-      : command('cover','fit','Phủ kín khung') + command('contain','image','Vừa toàn bộ ảnh') + command('flip','flip','Lật ngang') + command('lock', item.locked ? 'unlock' : 'lock', item.locked ? 'Mở khóa vị trí' : 'Khóa vị trí');
-    contents += divider + command('copySelection','copy','Chép đối tượng','⌘ C') + command('pasteSelection','copy','Dán vào trang','⌘ V') + command('duplicateItem','copy','Nhân bản','⌘ D') +
-      command('front','up','Đưa lên trên cùng') + command('back','down','Đưa xuống dưới cùng') +
-      command('freePlacement','panel',item.free ? 'Cắt theo khung' : 'Cho phép ra ngoài khung') +
-      divider + command('deleteItem','trash','Xóa đối tượng','⌫');
+    contents = item.type === 'bubble' ? command('editText','type',t("Sửa lời thoại"),'↵')
+      : command('cover','fit',t("Phủ kín khung")) + command('contain','image',t("Vừa toàn bộ ảnh")) + command('flip','flip',t("Lật ngang")) + command('lock', item.locked ? 'unlock' : 'lock', item.locked ? t("Mở khóa vị trí") : t("Khóa vị trí"));
+    contents += divider + command('copySelection','copy',t("Chép đối tượng"),'⌘ C') + command('pasteSelection','copy',t("Dán vào trang"),'⌘ V') + command('duplicateItem','copy',t("Nhân bản"),'⌘ D') +
+      command('front','up',t("Đưa lên trên cùng")) + command('back','down',t("Đưa xuống dưới cùng")) +
+      command('freePlacement','panel',item.free ? t("Cắt theo khung") : t("Cho phép ra ngoài khung")) +
+      divider + command('deleteItem','trash',t("Xóa đối tượng"),'⌫');
   } else {
-    contents = command('pasteSelection','copy','Dán vào trang','⌘ V') + divider + command('addSpeech','bubble','Thêm lời thoại tại đây') +
-      (frameIndex >= 0 ? command('splitVertical','layouts','Chia khung dọc') + command('splitHorizontal','layouts','Chia khung ngang') + command('customSplit','layouts','Chia theo tỉ lệ…') + command('frameManager','layouts','Gộp / sắp xếp khung…') + divider + command('background','image','Đặt ảnh nền cho khung') : command('addImage','image','Nhập ảnh')) +
-      divider + command('editLayout','layouts','Chỉnh bố cục') + command('pageSettings','sliders','Thiết lập trang') +
-      divider + command('undo','undo','Hoàn tác','⌘ Z',!past.length) + command('redo','redo','Làm lại','⇧ ⌘ Z',!future.length);
+    contents = command('pasteSelection','copy',t("Dán vào trang"),'⌘ V') + divider + command('addSpeech','bubble',t("Thêm lời thoại tại đây")) +
+      (frameIndex >= 0 ? command('splitVertical','layouts',t("Chia khung dọc")) + command('splitHorizontal','layouts',t("Chia khung ngang")) + command('customSplit','layouts',t("Chia theo tỉ lệ…")) + command('frameManager','layouts',t("Gộp / sắp xếp khung…")) + divider + command('background','image',t("Đặt ảnh nền cho khung")) : command('addImage','image',t("Nhập ảnh"))) +
+      divider + command('editLayout','layouts',t("Chỉnh bố cục")) + command('pageSettings','sliders',t("Thiết lập trang")) +
+      divider + command('undo','undo',t("Hoàn tác"),'⌘ Z',!past.length) + command('redo','redo',t("Làm lại"),'⇧ ⌘ Z',!future.length);
   }
-  contextMenu.innerHTML = `<div class="menu-heading">${item ? item.type === 'bubble' ? 'Lời thoại' : 'Ảnh' : frameIndex >= 0 ? 'Khung ' + (frameIndex + 1) : 'Trang truyện'}</div>` + contents;
+  contextMenu.innerHTML = `<div class="menu-heading">${item ? item.type === 'bubble' ? t("Lời thoại") : t("Ảnh") : frameIndex >= 0 ? t("Khung {0}", frameIndex + 1) : t("Trang truyện")}</div>` + contents;
   contextMenu.hidden = false;
   contextMenu.style.left = Math.max(8, Math.min(clientX, window.innerWidth - contextMenu.offsetWidth - 8)) + 'px';
   contextMenu.style.top = Math.max(8, Math.min(clientY, window.innerHeight - contextMenu.offsetHeight - 8)) + 'px';
@@ -2304,6 +2349,14 @@ document.addEventListener('keydown', event => {
   }
 });
 
+function updatePanelLabel(side) {
+  const button = $(`toggle-${side}`);
+  const open = button.getAttribute('aria-expanded') === 'true';
+  button.title = side === 'library' ? t(open ? "Thu thư viện" : "Mở thư viện")
+    : t(open ? "Thu bảng chỉnh sửa" : "Mở bảng chỉnh sửa");
+  button.setAttribute('aria-label', button.title);
+}
+
 function setPanel(side, open) {
   const workbench = $('workbench');
   const panel = $(side === 'library' ? 'library-panel' : 'properties-panel');
@@ -2313,8 +2366,7 @@ function setPanel(side, open) {
   const button = $(`toggle-${side}`);
   button.setAttribute('aria-expanded', open);
   panel.inert = !open;
-  button.title = `${open ? 'Thu' : 'Mở'} ${side === 'library' ? 'thư viện' : 'bảng chỉnh sửa'}`;
-  button.setAttribute('aria-label', button.title);
+  updatePanelLabel(side);
   try { localStorage.setItem(`comic-panel-${side}`, open ? 'open' : 'closed'); } catch {}
 }
 for (const side of ['library', 'properties']) {
@@ -2367,8 +2419,8 @@ window.addEventListener('resize', () => closePageMenu());
 
 const foldState = new Map();
 inspector.addEventListener('toggle', event => {
-  if (event.target.matches('details') && event.target.isConnected) {
-    foldState.set(event.target.querySelector('summary').textContent, event.target.open);
+  if (event.target.matches('[data-group]') && event.target.isConnected) {
+    foldState.set(event.target.dataset.group, event.target.open);
   }
 }, true);
 
@@ -2380,11 +2432,11 @@ $('background-file').addEventListener('change', async event => {
   if (!file || !request) return;
   const entry = fileEntry(file);
   if (!entry || file.size > 24 * 1024 * 1024 || !(await checkImage(file))) {
-    toast('Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG hợp lệ, tối đa 24 MB.');
+    toast(t("Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG hợp lệ, tối đa 24 MB."));
     return;
   }
   if (request.projectId !== project?.id || request.pageId !== activePage) {
-    toast('Trang đã đổi. Chọn khung rồi tải lại ảnh nền.');
+    toast(t("Trang đã đổi. Chọn khung rồi tải lại ảnh nền."));
     return;
   }
   try {
@@ -2392,13 +2444,13 @@ $('background-file').addEventListener('change', async event => {
     const key = `${id}.${entry.extension}`;
     await api(`${projectApi()}/assets/${key}`, { method: 'PUT', body: file });
     if (request.projectId !== project?.id) return;
-    project.assets.push({ id, key, character:'Ảnh nền', state:entry.filename });
+    project.assets.push({ id, key, character:t("Ảnh nền"), state:entry.filename });
     scheduleSave();
     renderAssets();
     if (request.pageId === activePage) {
       await addAsset(id, request.panel, undefined, true);
       setPanel('properties', true);
-      toast('Đã đặt ảnh nền. Kéo Độ mờ để chỉnh, mở khóa để dời ảnh.');
+      toast(t("Đã đặt ảnh nền. Kéo Độ mờ để chỉnh, mở khóa để dời ảnh."));
     }
   } catch (error) { toast(error.message); }
 });
@@ -2441,22 +2493,22 @@ $('import-package').onclick=()=>$('package-file').click();
 $('package-file').addEventListener('change',async event=>{
  const file=event.target.files[0];event.target.value='';if(!file)return;
  try{
- if(file.size>200*1024*1024)throw Error('Gói dự án tối đa 200 MB.');
+ if(file.size>200*1024*1024)throw Error(t("Gói dự án tối đa 200 MB."));
  const data=JSON.parse(await file.text());
- if(data.format!=='comic-studio-1'||!Array.isArray(data.project?.pages)||!data.project.pages.length||data.project.pages.length>200||!Array.isArray(data.files)||!Array.isArray(data.project.assets))throw Error('Gói dự án không hợp lệ.');
+ if(data.format!=='comic-studio-1'||!Array.isArray(data.project?.pages)||!data.project.pages.length||data.project.pages.length>200||!Array.isArray(data.files)||!Array.isArray(data.project.assets))throw Error(t("Gói dự án không hợp lệ."));
  const checked=[];
- for(const a of data.project.assets){const f=data.files.find(f=>f.key===a.key);if(!f||!/^data:image\/(png|jpeg|webp|gif|svg\+xml);base64,/.test(f.data)||!/^[-a-zA-Z0-9]+\.(png|jpg|jpeg|webp|gif|svg)$/.test(a.key))throw Error('Ảnh trong gói không hợp lệ.');const blob=await (await fetch(f.data)).blob();if(blob.size>24*1024*1024||!(await checkImage(blob)))throw Error('Ảnh hỏng hoặc quá lớn.');checked.push({key:a.key,blob});}
- for(const p of data.project.pages){if(typeof p.id!=='string'||!/^[a-zA-Z0-9-]+$/.test(p.id)||!Array.isArray(p.items)||!layouts[p.layout])throw Error('Trang trong gói không hợp lệ.');}
- toast('Đang nhập gói thành dự án mới…');const next=await api('/api/projects',{method:'POST',json:{title:(data.project.title||'Truyện')+' · bản nhập',folderId:currentFolder,layout:'single'}});
+ for(const a of data.project.assets){const f=data.files.find(f=>f.key===a.key);if(!f||!/^data:image\/(png|jpeg|webp|gif|svg\+xml);base64,/.test(f.data)||!/^[-a-zA-Z0-9]+\.(png|jpg|jpeg|webp|gif|svg)$/.test(a.key))throw Error(t("Ảnh trong gói không hợp lệ."));const blob=await (await fetch(f.data)).blob();if(blob.size>24*1024*1024||!(await checkImage(blob)))throw Error(t("Ảnh hỏng hoặc quá lớn."));checked.push({key:a.key,blob});}
+ for(const p of data.project.pages){if(typeof p.id!=='string'||!/^[a-zA-Z0-9-]+$/.test(p.id)||!Array.isArray(p.items)||!layouts[p.layout])throw Error(t("Trang trong gói không hợp lệ."));}
+ toast(t("Đang nhập gói thành dự án mới…"));const next=await api('/api/projects',{method:'POST',json:{title:(data.project.title||t("Truyện"))+t(" · bản nhập"),folderId:currentFolder,layout:'single'}});
  for(const a of checked)await api(`/api/projects/${next.id}/assets/${a.key}`,{method:'PUT',body:a.blob});
  next.pages=data.project.pages;next.assets=data.project.assets;next.meta=data.project.meta||{};
- const saved=await api(`/api/projects/${next.id}`,{method:'PUT',json:next});next.updatedAt=saved.updatedAt;openProject(next);toast('Đã nhập dự án và ảnh nguồn.');
+ const saved=await api(`/api/projects/${next.id}`,{method:'PUT',json:next});next.updatedAt=saved.updatedAt;openProject(next);toast(t("Đã nhập dự án và ảnh nguồn."));
  }catch(error){toast(error.message);}
 });
 
 $('resume-project').addEventListener('click',()=>{if($('resume-project').dataset.project)void openFromHome($('resume-project').dataset.project);});
-$('save-now').addEventListener('click',()=>flushSave().then(()=>{status('Đã lưu');toast('Tất cả thay đổi đã được lưu trên máy.');}).catch(error=>toast(error.message)));
-document.addEventListener('keydown',event=>{if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='s'&&!$('editor').hidden){event.preventDefault();void flushSave().then(()=>toast('Tất cả thay đổi đã được lưu trên máy.')).catch(error=>toast(error.message));}},true);
+$('save-now').addEventListener('click',()=>flushSave().then(()=>{status("Đã lưu");toast(t("Tất cả thay đổi đã được lưu trên máy."));}).catch(error=>toast(error.message)));
+document.addEventListener('keydown',event=>{if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='s'&&!$('editor').hidden){event.preventDefault();void flushSave().then(()=>toast(t("Tất cả thay đổi đã được lưu trên máy."))).catch(error=>toast(error.message));}},true);
 
 // Dashboard actions are available by right click, keyboard, or the visible ⋯ button.
 let managedProject = null;
@@ -2472,7 +2524,7 @@ function showProjectMenu(id, x, y, origin) {
   if (!entry) return;
   projectMenuOrigin = origin;
   projectMenu.dataset.project = id;
-  const actions = entry.trashed ? [['restore','Khôi phục dự án']] : [['open','Mở dự án'],['rename','Đổi tên…'],['move','Chuyển thư mục…'],...(canOpenFolder ? [['finder','Mở thư mục']] : []),['trash','Xóa dự án…']];
+  const actions = entry.trashed ? [['restore',t("Khôi phục dự án")]] : [['open',t("Mở dự án")],['rename',t("Đổi tên…")],['move',t("Chuyển thư mục…")],...(canOpenFolder ? [['finder',t("Mở thư mục")]] : []),['trash',t("Xóa dự án…")]];
   projectMenu.innerHTML = actions.map(([action,label]) => `<button type="button" role="menuitem" data-project-action="${action}" class="${action==='trash'?'danger':''}">${label}</button>`).join('');
   projectMenu.hidden = false;
   projectMenu.style.left = `${Math.max(8,Math.min(x,innerWidth-projectMenu.offsetWidth-8))}px`;
@@ -2483,15 +2535,15 @@ function showProjectManagement(id, action) {
   managedProject = libraryProjects.find(entry => entry.id === id);
   if (!managedProject) return;
   manageAction = action;
-  $('manage-project-heading').textContent = {rename:'Đổi tên truyện',move:'Chuyển thư mục',trash:'Xóa dự án?',restore:'Khôi phục dự án'}[action];
-  $('manage-project-description').textContent = action==='trash' ? `“${managedProject.title}” sẽ vào Thùng rác. Bạn có thể khôi phục; ảnh nguồn và trang truyện vẫn được giữ.` : `Dự án: ${managedProject.title}`;
+  $('manage-project-heading').textContent = {rename:t("Đổi tên truyện"),move:t("Chuyển thư mục"),trash:t("Xóa dự án?"),restore:t("Khôi phục dự án")}[action];
+  $('manage-project-description').textContent = action==='trash' ? t("“{0}” sẽ vào Thùng rác. Bạn có thể khôi phục; ảnh nguồn và trang truyện vẫn được giữ.", managedProject.title) : t("Dự án: {0}", managedProject.title);
   $('manage-name-label').hidden = action!=='rename';
   $('manage-folder-label').hidden = action!=='move';
   $('manage-project-name').value = managedProject.title;
   $('manage-project-name').required = action==='rename';
-  $('manage-project-folder').innerHTML = '<option value="">Thư mục gốc</option>'+folders.map(folder=>`<option value="${folder.id}">${escapeHtml(folder.name)}</option>`).join('');
+  $('manage-project-folder').innerHTML = `<option value="">${t("Thư mục gốc")}</option>`+folders.map(folder=>`<option value="${folder.id}">${escapeHtml(folder.name)}</option>`).join('');
   $('manage-project-folder').value = managedProject.folderId || '';
-  $('manage-project-submit').textContent = {rename:'Lưu tên',move:'Chuyển thư mục',trash:'Chuyển vào Thùng rác',restore:'Khôi phục'}[action];
+  $('manage-project-submit').textContent = {rename:t("Lưu tên"),move:t("Chuyển thư mục"),trash:t("Chuyển vào Thùng rác"),restore:t("Khôi phục")}[action];
   formMessage($('manage-project-form'),'');
   $('manage-project-dialog').showModal();
   if(action==='rename')$('manage-project-name').focus();
@@ -2531,6 +2583,50 @@ $('manage-project-form').addEventListener('submit',event=>{
     await flushSave();
     await api(`/api/projects/${managedProject.id}/manage`,{method:'POST',json:{action:manageAction,updatedAt:managedProject.updatedAt,title:$('manage-project-name').value.trim().normalize('NFC'),folderId:$('manage-project-folder').value||null}});
     if(project?.id===managedProject.id){project=null;images.clear();}
-    await loadHome();toast(manageAction==='trash'?'Đã chuyển vào Thùng rác. Có thể khôi phục từ thanh bên.':'Đã cập nhật dự án.');
+    await loadHome();toast(manageAction==='trash'?t("Đã chuyển vào Thùng rác. Có thể khôi phục từ thanh bên."):t("Đã cập nhật dự án."));
   });
+});
+
+for (const control of languageControls) {
+  const trigger = control.querySelector('summary');
+  control.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !control.open) return;
+    event.stopPropagation();
+    control.open = false;
+    trigger.focus();
+  });
+  control.addEventListener('focusout', event => {
+    if (!control.contains(event.relatedTarget)) control.open = false;
+  });
+  control.addEventListener('click', event => {
+    const option = event.target.closest('[data-locale]');
+    if (!option) return;
+    control.open = false;
+    trigger.focus();
+    if (!setLanguage(option.dataset.locale)) return;
+    updateLanguageControls();
+    closeContextMenu();
+    closePageMenu();
+    closeProjectMenu();
+    $('toast').hidden = true;
+    renderHome();
+    initPresets();
+    pro.translate();
+    for (const side of ['library', 'properties']) updatePanelLabel(side);
+    const notice = document.querySelector('.recovery-notice');
+    if (notice) translateRecoveryNotice(notice);
+
+    if (!project || $('editor').hidden) return;
+    translatePageList();
+    setTool(tool);
+    render();
+    renderAssets();
+    if (backgroundTarget !== null) $('background-banner-text').textContent = t("Chọn ảnh nền cho khung {0}", backgroundTarget + 1);
+    status(saveMessage, $('save-status').dataset.state);
+  });
+}
+document.addEventListener('pointerdown', event => {
+  for (const control of languageControls) {
+    if (!control.contains(event.target)) control.open = false;
+  }
 });

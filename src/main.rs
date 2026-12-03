@@ -4,6 +4,7 @@ use std::{
     ffi::OsStr,
     io,
     io::{Read, Seek, SeekFrom},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -13,7 +14,7 @@ use std::{
 use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
-    extract::{Request, State},
+    extract::{ConnectInfo, Request, State},
     http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -24,6 +25,7 @@ use tokio::{
     fs,
     net::TcpListener,
     sync::{Mutex, RwLock, Semaphore},
+    task::JoinSet,
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use uuid::Uuid;
@@ -139,7 +141,7 @@ struct Catalog {
 struct Studio {
     data: PathBuf,
     exports: PathBuf,
-    port: u16,
+    authorities: Vec<String>,
     catalog: RwLock<Catalog>,
     writes: Mutex<()>,
     preview_slots: Semaphore,
@@ -301,6 +303,18 @@ fn static_file(path: &str) -> Option<Response> {
         ),
         "/app.js" => (
             include_bytes!("../public/app.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "/ids.js" => (
+            include_bytes!("../public/ids.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "/i18n.js" => (
+            include_bytes!("../public/i18n.js"),
+            "text/javascript; charset=utf-8",
+        ),
+        "/messages-en.js" => (
+            include_bytes!("../public/messages-en.js"),
             "text/javascript; charset=utf-8",
         ),
         "/fonts/BeVietnamPro.ttf" => (
@@ -1013,31 +1027,37 @@ async fn export_request(
     }
 }
 
-async fn route(State(studio): State<Arc<Studio>>, request: Request) -> Result<Response> {
-    let authority = format!("127.0.0.1:{}", studio.port);
-    let localhost = format!("localhost:{}", studio.port);
+async fn route(
+    State(studio): State<Arc<Studio>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+) -> Result<Response> {
     let host = request
         .headers()
         .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    if host != Some(&authority) && host != Some(&localhost) {
+        .and_then(|value| value.to_str().ok())
+        .filter(|host| studio.authorities.iter().any(|allowed| allowed == host));
+    let Some(host) = host else {
         return Err(Failure(
             StatusCode::FORBIDDEN,
-            "Chỉ có thể mở Comic Studio trên máy này.".into(),
+            "Địa chỉ truy cập Comic Studio không được phép.".into(),
         ));
-    }
+    };
+    let can_open_folder = CAN_OPEN_FOLDER && peer.ip().is_loopback();
     if request.method() != Method::GET {
-        let origin = request
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|value| value.to_str().ok());
+        let origin = request.headers().get(header::ORIGIN);
         if request
             .headers()
             .get("x-comic-studio")
             .is_none_or(|value| value != "1")
             || origin.is_some_and(|value| {
-                value != format!("http://{authority}") && value != format!("http://{localhost}")
+                value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| value.strip_prefix("http://"))
+                    != Some(host)
             })
+            || (!can_open_folder && request.uri().path().ends_with("/finder"))
         {
             return Err(Failure(
                 StatusCode::FORBIDDEN,
@@ -1055,7 +1075,7 @@ async fn route(State(studio): State<Arc<Studio>>, request: Request) -> Result<Re
     let path: Vec<_> = path.trim_start_matches('/').split('/').collect();
     match (parts.method, path.as_slice()) {
         (Method::GET, ["api", "runtime"]) => Ok(ok(
-            json!({"engine":"rust","version":env!("CARGO_PKG_VERSION"),"canOpenFolder":CAN_OPEN_FOLDER}),
+            json!({"engine":"rust","version":env!("CARGO_PKG_VERSION"),"canOpenFolder":can_open_folder}),
         )),
         (Method::GET, ["api", "projects"]) => list_projects(&studio).await,
         (Method::POST, ["api", "projects"]) => create_project(&studio, body).await,
@@ -1129,21 +1149,57 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let port = env::var("PORT")
         .unwrap_or_else(|_| "4173".into())
         .parse::<u16>()?;
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let bind_ip = env::var_os("COMIC_BIND_IP")
+        .map(|value| {
+            value
+                .to_str()
+                .and_then(|value| value.parse::<Ipv4Addr>().ok())
+                .filter(|ip| {
+                    !ip.is_unspecified()
+                        && !ip.is_multicast()
+                        && !ip.is_broadcast()
+                        && !ip.is_loopback()
+                })
+                .ok_or("Set COMIC_BIND_IP to a specific local IPv4 address, such as 192.168.1.50.")
+        })
+        .transpose()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let port = listener.local_addr()?.port();
+    let mut listeners = vec![listener];
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await {
+        Ok(listener) => listeners.push(listener),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+            ) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut hosts = vec!["localhost".into(), "127.0.0.1".into(), "[::1]".into()];
+    if let Some(ip) = bind_ip {
+        listeners.push(TcpListener::bind((ip, port)).await?);
+        hosts.push(ip.to_string());
+    }
+    let mut authorities: Vec<_> = hosts.iter().map(|host| format!("{host}:{port}")).collect();
+    if port == 80 {
+        authorities.extend(hosts);
+    }
     let catalog = RwLock::new(catalog_at(&data).await?);
     let studio = Arc::new(Studio {
         data,
         exports,
-        port,
+        authorities,
         catalog,
         writes: Mutex::new(()),
         preview_slots: Semaphore::new(2),
         jobs: Mutex::new(HashMap::new()),
         recent_exports: Mutex::new(HashMap::new()),
     });
-    let url = format!("http://127.0.0.1:{port}");
+    let url = format!("http://localhost:{port}");
     println!("Comic Studio · Rust · {url}");
+    if let Some(ip) = bind_ip {
+        println!("Comic Studio · LAN · http://{ip}:{port}");
+    }
     if CAN_OPEN_FOLDER && env::args().any(|argument| argument == "--open") {
         tokio::task::spawn_blocking(move || {
             if let Err(error) = open_with_system(OsStr::new(&url)) {
@@ -1151,6 +1207,16 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
-    axum::serve(listener, Router::new().fallback(route).with_state(studio)).await?;
+    let router = Router::new().fallback(route).with_state(studio);
+    let mut servers = JoinSet::new();
+    for listener in listeners {
+        let service = router
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>();
+        servers.spawn(async move { axum::serve(listener, service).await });
+    }
+    if let Some(result) = servers.join_next().await {
+        result??;
+    }
     Ok(())
 }

@@ -1,26 +1,27 @@
+import { t } from './i18n.js';
 export const WIDTH = 900;
 export const HEIGHT = 1200;
 export const pageSizes = {
-  classic: { label: '3:4 · Trang truyện', width: WIDTH, height: HEIGHT },
-  story: { label: '9:16 · Dọc', width: 900, height: 1600 },
-  square: { label: '1:1 · Vuông', width: 1080, height: 1080 },
-  landscape: { label: '16:9 · Ngang', width: 1280, height: 720 },
-  wide: { label: '4:3 · Ngang', width: 1200, height: 900 },
+  classic: { get label() { return t("3:4 · Trang truyện"); }, width: WIDTH, height: HEIGHT },
+  story: { get label() { return t("9:16 · Dọc"); }, width: 900, height: 1600 },
+  square: { get label() { return t("1:1 · Vuông"); }, width: 1080, height: 1080 },
+  landscape: { get label() { return t("16:9 · Ngang"); }, width: 1280, height: 720 },
+  wide: { get label() { return t("4:3 · Ngang"); }, width: 1200, height: 900 },
 };
 export const pageSize = page => Object.hasOwn(pageSizes, page?.size) ? pageSizes[page.size] : pageSizes.classic;
 export const DEFAULT_SPACING = 24;
 export const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
 export const layouts = {
-  classic: { name: 'Toàn cảnh + cặp', cells: [[0, 0, 1, .48], [0, .48, .5, 1], [.5, .48, 1, 1]] },
-  splash: { name: 'Một khung', cells: [[0, 0, 1, 1]] },
-  duo: { name: 'Hai khung ngang', cells: [[0, 0, 1, .5], [0, .5, 1, 1]] },
-  columns: { name: 'Hai khung dọc', cells: [[0, 0, .5, 1], [.5, 0, 1, 1]] },
-  diagonal: { name: 'Hai khung xéo', cells: [[0, 0, .5, 1], [.5, 0, 1, 1]], dividers: { 'x:0.5': [.36, .64] } },
-  strips: { name: 'Ba dải ngang', cells: [0, 1, 2].map(i => [0, i / 3, 1, (i + 1) / 3]) },
-  grid: { name: 'Lưới 2 × 2', cells: [0, .5].flatMap(y => [0, .5].map(x => [x, y, x + .5, y + .5])) },
-  six: { name: 'Lưới 2 × 3', cells: [0, 1, 2].flatMap(i => [0, .5].map(x => [x, i / 3, x + .5, (i + 1) / 3])) },
-  left: { name: 'Dọc + hai khung', cells: [[0, 0, .54, 1], [.54, 0, 1, .5], [.54, .5, 1, 1]] }
+  classic: { get name() { return t("Toàn cảnh + cặp"); }, cells: [[0, 0, 1, .48], [0, .48, .5, 1], [.5, .48, 1, 1]] },
+  splash: { get name() { return t("Một khung"); }, cells: [[0, 0, 1, 1]] },
+  duo: { get name() { return t("Hai khung ngang"); }, cells: [[0, 0, 1, .5], [0, .5, 1, 1]] },
+  columns: { get name() { return t("Hai khung dọc"); }, cells: [[0, 0, .5, 1], [.5, 0, 1, 1]] },
+  diagonal: { get name() { return t("Hai khung xéo"); }, cells: [[0, 0, .5, 1], [.5, 0, 1, 1]], dividers: { 'x:0.5': [.36, .64] } },
+  strips: { get name() { return t("Ba dải ngang"); }, cells: [0, 1, 2].map(i => [0, i / 3, 1, (i + 1) / 3]) },
+  grid: { get name() { return t("Lưới 2 × 2"); }, cells: [0, .5].flatMap(y => [0, .5].map(x => [x, y, x + .5, y + .5])) },
+  six: { get name() { return t("Lưới 2 × 3"); }, cells: [0, 1, 2].flatMap(i => [0, .5].map(x => [x, i / 3, x + .5, (i + 1) / 3])) },
+  left: { get name() { return t("Dọc + hai khung"); }, cells: [[0, 0, .54, 1], [.54, 0, 1, .5], [.54, .5, 1, 1]] }
 };
 
 // Older projects inherit the original 4 px dark frame border.

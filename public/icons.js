@@ -42,3 +42,19 @@ const strokes = {
 export function icon(name, size = 18) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${strokes[name] || ''}</svg>`;
 }
+
+const usStars = Array.from({ length: 9 }, (_, row) => {
+  const stagger = row % 2;
+  const y = 1 + 1.2 * row;
+  return Array.from({ length: 6 - stagger }, (_, column) => {
+    const x = 1.2 + 1.15 * stagger + 2.3 * column;
+    return `<circle cx="${x}" cy="${y}" r=".34"/>`;
+  }).join('');
+}).join('');
+
+export function languageFlag(language) {
+  if (language === 'vi') {
+    return '<svg class="language-flag" viewBox="0 0 30 20" aria-hidden="true"><path fill="#da251d" d="M0 0h30v20H0z"/><path fill="#ff0" d="m15 4 1.41 4.15h4.3l-3.48 2.57 1.3 4.18L15 12.36l-3.53 2.54 1.3-4.18L9.3 8.15h4.29z"/></svg>';
+  }
+  return `<svg class="language-flag" viewBox="0 0 38 26" preserveAspectRatio="none" aria-hidden="true"><path fill="#fff" d="M0 0h38v26H0z"/><path stroke="#b31942" stroke-width="2" d="M0 1h38M0 5h38M0 9h38M0 13h38M0 17h38M0 21h38M0 25h38"/><path fill="#0a3161" d="M0 0h14.8v14H0z"/><g fill="#fff" transform="translate(0 .7)">${usStars}</g></svg>`;
+}

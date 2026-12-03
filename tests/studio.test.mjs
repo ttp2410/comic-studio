@@ -2,6 +2,31 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {selectedPageIndexes,zipStore,rasterPdf} from '../public/exports.js';
 import {splitCells,geometry,pageSize,resizePage} from '../public/geometry.js';
+import {currentLanguage, relativeTime, setLanguage, t} from '../public/i18n.js';
+
+test('switching locale updates editor labels without changing model identifiers', () => {
+  const page = { size: 'story' };
+  const originalSize = pageSize(page);
+  const originalLanguage = currentLanguage();
+  try {
+    setLanguage('en');
+    assert.equal(t('Khung {0}', 3), 'Panel 3');
+    assert.equal(t('Dự án: {0}', 'Truyện Việt'), 'Project: Truyện Việt');
+    assert.equal(t('Số trang xuất không hợp lệ.'), 'Invalid export page count.');
+    assert.equal(relativeTime(-1, 'minute'), '1 minute ago');
+    assert.equal(pageSize(page).label, '9:16 · Portrait');
+    assert.equal(setLanguage('es'), false);
+    assert.equal(currentLanguage(), 'en');
+
+    setLanguage('vi');
+    assert.equal(t('Khung {0}', 3), 'Khung 3');
+    assert.equal(pageSize(page), originalSize);
+    assert.equal(pageSize(page).label, '9:16 · Dọc');
+  } finally {
+    setLanguage(originalLanguage);
+  }
+});
+
 test('page ranges reject bad input and deduplicate in reading order',()=>{
  assert.deepEqual(selectedPageIndexes('3,1-3,5',5),[0,1,2,4]);
  assert.deepEqual(selectedPageIndexes('',2),[0,1]);
