@@ -1,6 +1,8 @@
 use std::{
     collections::{HashMap, HashSet},
-    env, io,
+    env,
+    ffi::OsStr,
+    io,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -340,20 +342,58 @@ fn static_file(path: &str) -> Option<Response> {
     Some(file_response(bytes, kind, false))
 }
 
-async fn open_finder(path: PathBuf) -> Result<Response> {
-    if !cfg!(target_os = "macos") {
+const CAN_OPEN_FOLDER: bool = cfg!(any(target_os = "macos", windows));
+
+#[cfg(target_os = "macos")]
+fn open_with_system(target: &OsStr) -> io::Result<()> {
+    let status = Command::new("/usr/bin/open").arg(target).status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("macOS could not open the target"))
+    }
+}
+
+#[cfg(windows)]
+fn open_with_system(target: &OsStr) -> io::Result<()> {
+    use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let target: Vec<u16> = target.encode_wide().chain(std::iter::once(0)).collect();
+    // The wide string is null-terminated and lives through the call. Let Windows
+    // choose its default handler for either a folder or a localhost URL.
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            std::ptr::null(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("ShellExecuteW error {result}")))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn open_with_system(_target: &OsStr) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "System launcher unavailable",
+    ))
+}
+
+async fn open_folder(path: PathBuf) -> Result<Response> {
+    if !CAN_OPEN_FOLDER {
         return Err(Failure::missing());
     }
-    let result = tokio::task::spawn_blocking(move || {
-        std::process::Command::new("/usr/bin/open")
-            .arg(path)
-            .status()
-    })
-    .await
-    .map_err(Failure::internal)??;
-    if !result.success() {
-        return Err(Failure::internal("Finder rejected the path"));
-    }
+    tokio::task::spawn_blocking(move || open_with_system(path.as_os_str()))
+        .await
+        .map_err(Failure::internal)??;
     Ok(ok(json!({})))
 }
 
@@ -441,6 +481,11 @@ async fn snapshot(path: &std::path::Path, project: &Project, force: bool) -> Res
 }
 
 fn preview_tool(name: &str) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
     // Finder-launched apps may not inherit the Homebrew paths from the shell.
     env::var_os("PATH")
         .into_iter()
@@ -449,7 +494,7 @@ fn preview_tool(name: &str) -> Option<PathBuf> {
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
         ])
-        .map(|dir| dir.join(name))
+        .map(|dir| dir.join(&name))
         .find(|path| path.is_file())
 }
 
@@ -795,7 +840,7 @@ async fn project_request(
                 load::<Project>(&path.join("history").join(version)).await?,
             )?))
         }
-        (Method::POST, ["finder"]) => open_finder(path).await,
+        (Method::POST, ["finder"]) => open_folder(path).await,
         (Method::GET, ["assets", key, "preview"]) => {
             asset_preview(studio, id, &path, key, 1200).await
         }
@@ -843,7 +888,7 @@ async fn project_request(
                 .get(&id)
                 .cloned()
                 .ok_or_else(Failure::missing)?;
-            open_finder(output).await
+            open_folder(output).await
         }
         (method, ["exports", token, tail @ ..]) => {
             export_request(studio, id, uuid(token)?, method, tail, body).await
@@ -955,7 +1000,7 @@ async fn export_request(
                 .await
                 .insert(id, job.output.clone());
             Ok(ok(
-                json!({"folder":job.output, "count":job.count, "finder":cfg!(target_os="macos")}),
+                json!({"folder":job.output, "count":job.count, "finder":CAN_OPEN_FOLDER}),
             ))
         }
         (Method::DELETE, []) => {
@@ -1010,7 +1055,7 @@ async fn route(State(studio): State<Arc<Studio>>, request: Request) -> Result<Re
     let path: Vec<_> = path.trim_start_matches('/').split('/').collect();
     match (parts.method, path.as_slice()) {
         (Method::GET, ["api", "runtime"]) => Ok(ok(
-            json!({"engine":"rust","version":env!("CARGO_PKG_VERSION")}),
+            json!({"engine":"rust","version":env!("CARGO_PKG_VERSION"),"canOpenFolder":CAN_OPEN_FOLDER}),
         )),
         (Method::GET, ["api", "projects"]) => list_projects(&studio).await,
         (Method::POST, ["api", "projects"]) => create_project(&studio, body).await,
@@ -1060,7 +1105,7 @@ async fn route(State(studio): State<Arc<Studio>>, request: Request) -> Result<Re
                 .get(&uuid(id)?)
                 .map(|(path, _)| path.clone())
                 .ok_or_else(Failure::missing)?;
-            open_finder(path).await
+            open_folder(path).await
         }
         _ => Err(Failure::missing()),
     }
@@ -1099,10 +1144,12 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     });
     let url = format!("http://127.0.0.1:{port}");
     println!("Comic Studio · Rust · {url}");
-    if cfg!(target_os = "macos") && env::args().any(|argument| argument == "--open") {
-        let _ = std::process::Command::new("/usr/bin/open")
-            .arg(&url)
-            .spawn();
+    if CAN_OPEN_FOLDER && env::args().any(|argument| argument == "--open") {
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) = open_with_system(OsStr::new(&url)) {
+                eprintln!("Could not open the browser: {error}. Open {url} manually.");
+            }
+        });
     }
     axum::serve(listener, Router::new().fallback(route).with_state(studio)).await?;
     Ok(())

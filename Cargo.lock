@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "comic-studio"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "axum",
  "chrono",
@@ -125,6 +125,7 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "uuid",
+ "windows-sys",
 ]
 
 [[package]]

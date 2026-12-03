@@ -28,6 +28,7 @@ const assetMime = 'application/x-comic-asset';
 const layoutMime = 'application/x-comic-layout';
 const bubbleMime = 'application/x-comic-bubble';
 const formatDate = new Intl.DateTimeFormat('vi-VN', { dateStyle: 'medium', timeStyle:'short' });
+let canOpenFolder = false;
 let currentFolder = null;
 let folders = [];
 let libraryProjects = [];
@@ -1776,7 +1777,7 @@ function renderHome() {
   document.querySelector('.home-templates').hidden = viewingTrash;
   $('trash-projects').setAttribute('aria-current', viewingTrash ? 'page' : 'false');
   $('home-project-count').textContent = `${filtered.length} truyện`;
-  $('folder-finder').hidden = !active || viewingTrash;
+  $('folder-finder').hidden = !canOpenFolder || !active || viewingTrash;
   if (active || viewingTrash) $('all-projects').removeAttribute('aria-current');
   else $('all-projects').setAttribute('aria-current', 'page');
   $('folder-list').innerHTML = folders.map(folder => `<button type="button" class="nav-button" data-folder="${folder.id}" ${folder.id === currentFolder ? 'aria-current="page"' : ''}>
@@ -1986,6 +1987,7 @@ $('folder-finder').addEventListener('click', async () => {
 
 $('projects-button').addEventListener('click', () => {
   if (!project || switching || importing || exporting) return;
+  $('project-finder').hidden = !canOpenFolder;
   $('rename-title').value = project.title;
   formMessage($('rename-form'), '');
   $('projects-dialog').showModal();
@@ -2161,11 +2163,13 @@ async function init() {
   await document.fonts.ready;
   initPresets();
   try {
+    const runtime = await api('/api/runtime').catch(() => null);
+    canOpenFolder = Boolean(runtime?.canOpenFolder);
     await loadHome();
     const id = /^#truyen\/([^/]+)$/.exec(window.location.hash)?.[1];
     if (id && libraryProjects.some(entry => entry.id === id && !entry.trashed)) await openFromHome(id, false);
   } catch (error) {
-    $('home-projects').innerHTML = `<p class="muted">${escapeHtml(error.message)} Mở lại studio bằng tệp Mở Comic Studio.command.</p>`;
+    $('home-projects').innerHTML = `<p class="muted">${escapeHtml(error.message)} Hãy kiểm tra Comic Studio đang chạy rồi tải lại trang.</p>`;
   } finally {
     await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
     if (project && !$('editor').hidden) { if (autoFit) fitZoom(); draw(); }
@@ -2468,7 +2472,7 @@ function showProjectMenu(id, x, y, origin) {
   if (!entry) return;
   projectMenuOrigin = origin;
   projectMenu.dataset.project = id;
-  const actions = entry.trashed ? [['restore','Khôi phục dự án']] : [['open','Mở dự án'],['rename','Đổi tên…'],['move','Chuyển thư mục…'],['finder','Mở trong Finder'],['trash','Xóa dự án…']];
+  const actions = entry.trashed ? [['restore','Khôi phục dự án']] : [['open','Mở dự án'],['rename','Đổi tên…'],['move','Chuyển thư mục…'],...(canOpenFolder ? [['finder','Mở thư mục']] : []),['trash','Xóa dự án…']];
   projectMenu.innerHTML = actions.map(([action,label]) => `<button type="button" role="menuitem" data-project-action="${action}" class="${action==='trash'?'danger':''}">${label}</button>`).join('');
   projectMenu.hidden = false;
   projectMenu.style.left = `${Math.max(8,Math.min(x,innerWidth-projectMenu.offsetWidth-8))}px`;
