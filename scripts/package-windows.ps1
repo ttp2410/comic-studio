@@ -26,7 +26,8 @@ try {
     $url = $null
     for ($i = 0; $i -lt 50 -and -not $url; $i++) {
         if ($server.HasExited) { throw "Comic Studio exited with code $($server.ExitCode)." }
-        $match = [regex]::Match((Get-Content $log -Raw -ErrorAction SilentlyContinue), 'http://127\.0\.0\.1:\d+')
+        [string]$output = Get-Content $log -Raw -ErrorAction SilentlyContinue
+        $match = [regex]::Match($output, 'http://127\.0\.0\.1:\d+')
         if ($match.Success) { $url = $match.Value } else { Start-Sleep -Milliseconds 200 }
     }
     if (-not $url) { throw 'Comic Studio did not start.' }
