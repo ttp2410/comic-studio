@@ -17,32 +17,32 @@
       <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span>Comic Studio</span></div>
       <nav class="home-nav" aria-label="Không gian làm việc">
         <button type="button" id="all-projects" class="nav-button" aria-current="page"><span data-icon="layouts"></span> Tất cả truyện</button>
-        <div class="folder-heading"><span>Thư mục</span><button id="new-folder" class="icon-button" type="button" title="Tạo thư mục" aria-label="Tạo thư mục"><span data-icon="plus"></span></button></div>
+        <div class="folder-heading"><span>Thư mục</span><button id="new-folder" class="icon-button" type="button" title="Tạo thư mục" aria-label="Tạo thư mục" disabled><span data-icon="plus"></span></button></div>
         <div id="folder-list" class="folder-list"></div><button id="trash-projects" class="nav-button" type="button">Thùng rác</button>
       </nav>
       <div class="home-sidebar-foot"><span class="online-dot"></span> Lưu trên máy</div>
     </aside>
     <main class="home-main">
-      <header class="home-header"><span><span data-icon="folder"></span> Không gian làm việc</span><details id="home-language" class="language-picker" data-language></details></header>
+      <header class="home-header"><nav id="home-path" class="home-path" aria-label="Vị trí hiện tại"></nav><details id="home-language" class="language-picker" data-language></details></header>
       <div class="home-content">
-        <section class="home-hero">
-          <div class="hero-content"><span class="hero-eyebrow" id="home-eyebrow">KHÔNG GIAN SÁNG TÁC</span><h1 id="home-title">Câu chuyện bắt đầu từ đây.</h1><p id="home-description">Chọn bố cục, thêm nhân vật và kể câu chuyện theo cách của bạn.</p><div id="resume-meta" class="resume-meta" hidden></div><div class="hero-actions"><button id="resume-project" class="button primary" type="button" hidden>Tiếp tục vẽ <span aria-hidden="true">→</span></button><button id="hero-create" type="button" class="button primary" disabled><span data-icon="plus"></span> Tạo truyện</button><button id="import-package" class="button quiet" type="button">Mở gói dự án</button><input id="package-file" type="file" accept=".json" hidden><button id="hero-folder" hidden class="button quiet" type="button" disabled><span data-icon="folder"></span> Tạo thư mục</button></div></div>
+        <section class="home-hero" hidden>
+          <div class="hero-content"><span class="hero-eyebrow" id="home-eyebrow">KHÔNG GIAN SÁNG TÁC</span><h1 id="home-title">Câu chuyện bắt đầu từ đây.</h1><p id="home-description">Chọn bố cục, thêm nhân vật và kể câu chuyện theo cách của bạn.</p><div id="resume-meta" class="resume-meta" hidden></div><div class="hero-actions"><button id="resume-project" class="button primary" type="button" hidden>Tiếp tục vẽ <span aria-hidden="true">→</span></button><button id="hero-create" type="button" class="button primary" disabled><span data-icon="plus"></span> Tạo truyện</button><button id="import-package" class="button quiet" type="button">Mở gói truyện</button><input id="package-file" type="file" accept=".json" hidden></div></div>
           <div class="hero-art" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
         </section>
-        <section class="home-section">
+        <section class="home-section" id="home-list-section">
           <div class="section-head"><div><h2 id="home-projects-heading">Tất cả truyện</h2><span id="home-project-count"></span></div><button id="folder-finder" type="button" class="button outlined" hidden><span data-icon="folder"></span> Mở thư mục</button></div>
           <div id="home-projects" class="project-grid"><p class="muted">Đang tải dự án…</p></div>
         </section>
-        <section class="home-section home-templates"><div class="section-head"><h2>Bắt đầu với bố cục</h2></div><div id="home-layouts" class="template-grid"></div></section>
+        <section class="home-section home-templates" hidden><div class="section-head"><h2>Bắt đầu với bố cục</h2></div><div id="home-layouts" class="template-grid"></div></section>
       </div>
     </main>
   </div>
 
   <div id="editor" class="studio" hidden>
     <header class="topbar">
-      <button id="show-home" class="button home-link" type="button" title="Về danh sách truyện" aria-label="Về danh sách truyện"><span class="brand-mark" aria-hidden="true"></span><span>Dự án</span></button>
+      <button id="show-home" class="button home-link" type="button" title="Về danh sách truyện" aria-label="Về danh sách truyện"><span class="brand-mark" aria-hidden="true"></span><span>Không gian làm việc</span></button>
       <div class="header-divider"></div>
-      <button id="projects-button" class="button project-button" type="button" aria-haspopup="dialog" title="Đổi tên dự án"><span class="project-identity"><span id="project-title">Dự án</span><small id="work-context">Đang làm</small></span><span data-icon="down"></span></button>
+      <button id="projects-button" class="button project-button" type="button" aria-haspopup="dialog" title="Thiết lập truyện"><span class="project-identity"><span id="project-title">Dự án</span><small id="work-context">Đang làm</small></span><span data-icon="down"></span></button>
       <button id="save-now" class="button save-button" type="button" title="Lưu thay đổi (⌘/Ctrl+S)">Lưu</button><span id="save-status" class="save-status" role="status"><i class="online-dot"></i><span>Đang mở…</span></span>
       <div class="top-actions">
         <details id="editor-language" class="language-picker" data-language></details>
@@ -60,6 +60,7 @@
           <button type="button" class="tab" data-view="tags" aria-pressed="false">Tag</button>
           <button type="button" class="tab" data-view="bubbles" aria-pressed="false"><span data-icon="bubble"></span> Thoại</button>
         </div>
+        <button id="add-free-text" class="button outlined library-text-tool" type="button" data-bubble="text" draggable="true" title="Bấm để thêm chữ hoặc kéo thả lên trang"><span data-icon="type"></span> Chữ tự do</button>
         <section id="assets-view" class="library-view"><div id="background-banner" class="background-banner" hidden><span id="background-banner-text"></span><button type="button" id="cancel-background" class="icon-button" aria-label="Hủy chọn nền"><span data-icon="close"></span></button></div>
           <div class="library-actions">
             <button id="import-folder" class="button outlined" type="button"><span data-icon="folder"></span> Nhập thư mục</button>
@@ -104,16 +105,31 @@
   </div>
 
   <dialog id="projects-dialog" class="dialog">
-    <div class="dialog-head"><h2>Thông tin truyện</h2><button class="icon-button" type="button" data-close="projects-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
-    <form id="rename-form" class="project-form"><label for="rename-title">Tên truyện</label><input id="rename-title" required maxlength="100"><div class="dialog-actions"><button id="project-finder" type="button" class="button outlined"><span data-icon="folder"></span> Mở thư mục</button><button type="submit" class="button primary">Lưu tên</button></div></form>
+    <div class="dialog-head"><h2>Thiết lập truyện</h2><button class="icon-button" type="button" data-close="projects-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
+    <form id="rename-form" class="project-form"><label for="rename-title">Tên truyện</label><input id="rename-title" required maxlength="100"><div data-project-settings></div><div class="dialog-actions"><button id="project-finder" type="button" class="button outlined"><span data-icon="folder"></span> Mở thư mục</button><button type="submit" class="button primary">Lưu thiết lập</button></div></form>
   </dialog>
   <dialog id="create-dialog" class="dialog">
     <div class="dialog-head"><h2>Tạo truyện</h2><button class="icon-button" type="button" data-close="create-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
-    <form id="create-form" class="project-form"><label for="create-title">Tên truyện</label><input id="create-title" placeholder="Ví dụ Mèo Mực" maxlength="100" required><label for="create-folder">Lưu trong</label><select id="create-folder"></select><label for="create-layout">Bố cục trang đầu</label><select id="create-layout"></select><div class="dialog-actions"><button type="submit" class="button primary"><span data-icon="plus"></span> Tạo truyện</button></div></form>
+    <form id="create-form" class="project-form"><div class="project-create-fields">
+        <div><label for="create-title">Tên truyện</label><input id="create-title" placeholder="Ví dụ Mèo Mực" maxlength="100" required></div>
+        <div>
+          <div class="create-folder-label"><label for="create-folder">Thư mục lưu</label><button id="create-new-folder" class="button quiet" type="button"><span data-icon="plus"></span> Tạo thư mục</button></div>
+          <select id="create-folder" required></select>
+        </div>
+        <div><label for="create-layout">Bố cục trang đầu</label><select id="create-layout"></select></div>
+        <div><label for="create-chapter">Chương đầu (tuỳ chọn)</label><input id="create-chapter" maxlength="80" placeholder="Chương 1"></div>
+      </div><div data-project-settings></div><div class="dialog-actions"><button type="submit" class="button primary"><span data-icon="plus"></span> Tạo truyện</button></div></form>
   </dialog>
   <dialog id="folder-dialog" class="dialog">
-    <div class="dialog-head"><h2>Tạo thư mục</h2><button class="icon-button" type="button" data-close="folder-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
-    <form id="folder-form" class="project-form"><label for="folder-name">Tên thư mục</label><input id="folder-name" placeholder="Ví dụ Truyện đang vẽ" maxlength="100" required><div class="dialog-actions"><button type="submit" class="button primary"><span data-icon="plus"></span> Tạo thư mục</button></div></form>
+    <div class="dialog-head"><h2 id="folder-dialog-heading">Tạo thư mục</h2><button class="icon-button" type="button" data-close="folder-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
+    <form id="folder-form" class="project-form"><label for="folder-name">Tên thư mục</label><input id="folder-name" maxlength="100" required><div class="dialog-actions"><button id="folder-submit" type="submit" class="button primary">Tạo thư mục</button></div></form>
+  </dialog>
+  <dialog id="delete-folder-dialog" class="dialog" aria-labelledby="delete-folder-heading" aria-describedby="delete-folder-description">
+    <form id="delete-folder-form">
+      <div class="dialog-head"><h2 id="delete-folder-heading">Xóa thư mục?</h2><button class="icon-button" type="button" data-close="delete-folder-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
+      <p id="delete-folder-description"></p>
+      <div class="dialog-actions"><button type="button" class="button outlined" data-close="delete-folder-dialog" autofocus>Hủy</button><button type="submit" class="button outlined">Xóa thư mục</button></div>
+    </form>
   </dialog>
   <dialog id="import-dialog" class="dialog">
     <div class="dialog-head"><h2>Nhập ảnh nhân vật</h2><button class="icon-button" type="button" data-close="import-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
@@ -140,6 +156,7 @@
   </dialog>
   <div id="page-options" class="context-menu" role="menu" aria-label="Thao tác với trang" hidden>
     <div class="menu-heading" id="page-menu-title">Trang truyện</div>
+    <button id="show-chapters" type="button" role="menuitem"><span data-icon="pages"></span>Trang & chương</button>
     <button id="page-size-button" type="button" role="menuitem"><span data-icon="fit"></span>Kích thước trang…</button>
     <button id="copy-page" type="button" role="menuitem"><span data-icon="copy"></span>Nhân bản trang</button>
     <button id="page-up" type="button" role="menuitem"><span data-icon="up"></span>Đưa lên trước</button>

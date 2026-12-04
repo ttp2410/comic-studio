@@ -151,7 +151,13 @@ export function drawBubble(ctx, item) {
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
   ctx.lineWidth = stroke || 1;
-  if (style !== 'sfx') {
+  const plainText = style === 'text';
+  if (plainText && item.fill) {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, body, Math.min(item.radius ?? 10, w / 2, body / 2));
+    ctx.fill();
+  }
+  if (!plainText && style !== 'sfx') {
     ctx.beginPath();
     if (style === 'oval' || style === 'whisper') {
       ctx.ellipse(x + w / 2, y + body / 2, w / 2, body / 2, 0, 0, Math.PI * 2);
@@ -202,8 +208,10 @@ export function drawBubble(ctx, item) {
     }
   }
 
-  const textWidth = Math.max(8,Math.min(w-2*(item.textPadding ?? 0),w * (['oval', 'whisper', 'thought', 'shout'].includes(style) ? .67 : .88)));
-  const maxHeight = Math.max(8,Math.min(body-2*(item.textPadding ?? 0),body * (style === 'sfx' ? .94 : .76)));
+  const widthRatio = plainText ? 1 : ['oval', 'whisper', 'thought', 'shout'].includes(style) ? .67 : .88;
+  const heightRatio = plainText ? 1 : style === 'sfx' ? .94 : .76;
+  const textWidth = Math.max(8, Math.min(w - 2 * (item.textPadding ?? 0), w * widthRatio));
+  const maxHeight = Math.max(8, Math.min(body - 2 * (item.textPadding ?? 0), body * heightRatio));
   const { font, lines, leading, overflow, size } = bubbleTextLayout(ctx, item, textWidth, maxHeight);
   ctx.font = font;
   const align = item.align || 'center';
@@ -330,6 +338,8 @@ export function drawPage(ctx, page, getImage, preview = {}) {
     }
   });
   for (const item of page.items.filter(item => item.free)) drawItem(ctx, item, getImage);
+  const repeat = preview.repeatedText;
+  if (repeat) drawRepeatedText(ctx, repeat, { w: WIDTH, h: HEIGHT });
   if (preview.editLayout) drawGuides(ctx, guides, zoom, preview.divider, theme);
   const selected = preview.item && page.items.find(item => item.id === preview.item);
   if (selected && !selected.hidden) {
@@ -356,5 +366,48 @@ export function drawPage(ctx, page, getImage, preview = {}) {
     }
     ctx.restore();
   }
+  ctx.restore();
+}
+
+export function repeatedTextBounds(ctx, style, page) {
+  const fontSize = clamp(Number(style.fontSize) || 30, 10, 160);
+  const margin = Math.min(24, page.w / 5, page.h / 5);
+  const padding = style.fill ? 8 : 0;
+  const availableWidth = page.w - 2 * margin;
+  const h = Math.min(fontSize * 1.25 + padding * 2, page.h - 2 * margin);
+  const font = `400 ${fontSize}px ${(fonts[style.font] || fonts.hand).css}`;
+  ctx.save();
+  ctx.font = font;
+  const w = Math.min(ctx.measureText(style.text).width + padding * 2 + 2, availableWidth);
+  ctx.restore();
+  const corner = typeof style.corner === 'string' ? style.corner : 'bottom-right';
+  const { x, y } = style.position || {};
+  const left = margin, top = margin;
+  const travelX = Math.max(1, availableWidth - w);
+  const travelY = Math.max(1, page.h - 2 * margin - h);
+  const minU = -left / travelX;
+  const maxU = (page.w - left - w) / travelX;
+  const minV = -top / travelY;
+  const maxV = (page.h - top - h) / travelY;
+  const u = corner === 'custom' && Number.isFinite(x) ? clamp(x, minU, maxU) : Number(corner.endsWith('right'));
+  const v = corner === 'custom' && Number.isFinite(y) ? clamp(y, minV, maxV) : Number(corner.startsWith('bottom'));
+  return { x: left + u * travelX, y: top + v * travelY, w, h, left, top, travelX, travelY, u, v, minU, maxU, minV, maxV, font, padding };
+}
+
+function drawRepeatedText(ctx, style, page) {
+  if (typeof style.text !== 'string' || !style.text.trim()) return;
+  const { x, y, w, h, font, padding } = repeatedTextBounds(ctx, style, page);
+  ctx.save();
+  ctx.font = font;
+  if (style.fill) {
+    ctx.fillStyle = style.fill;
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, Math.min(8, w / 2, h / 2));
+    ctx.fill();
+  }
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = style.color;
+  ctx.fillText(style.text, x + w / 2, y + h / 2, Math.max(1, w - padding * 2));
   ctx.restore();
 }

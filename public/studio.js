@@ -7,7 +7,7 @@ import {download} from './exports.js';
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const copy=x=>structuredClone(x);
 export function installStudio(b) {
- let ids=[],clipboard=null,gesture=null,lines=[],focusPanels=null,editing=null,replaceMode=false,lastProject=null,viewTimer;
+ let ids=[],clipboard=null,gesture=null,lines=[],focusPanels=null,editing=null,replaceMode=false,lastProject=null;
  const overlay=document.createElement('div');overlay.id='studio-overlay';overlay.innerHTML='<svg></svg><div class="floating-tools" hidden></div>';
  document.body.append(overlay);const svg=overlay.querySelector('svg'),bar=overlay.querySelector('.floating-tools');
  const warning=document.createElement('div');warning.className='text-overflow';warning.hidden=true;overlay.append(warning);const measureCanvas=document.createElement('canvas');measureCanvas.width=1;measureCanvas.height=1;const measureContext=measureCanvas.getContext('2d');
@@ -45,7 +45,7 @@ export function installStudio(b) {
  if(id==='replace'){if(list[0]?.type==='image'){replaceMode=true;replaceBanner.hidden=false;b.view('assets');b.toast(t("Chọn trạng thái trong thư viện để thay ảnh, giữ vị trí và kích thước."));}return;}
  if(id==='favorite'){const asset=s().project.assets.find(a=>a.id===list[0]?.asset);if(asset)b.change(()=>{asset.favorite=!asset.favorite;});b.assets();return;}
  if(id==='text')return editText();
- if(id==='save-style'){if(list[0]?.type!=='bubble')return;open(t("Lưu kiểu thoại"),`<label>${t("Tên kiểu")}<input id="preset-name" maxlength="60" value="${t("Kiểu thoại của tôi")}"></label>${buttons([['confirm-style',t("Lưu kiểu")]])}`);return;}
+ if(id==='save-style'){if(list[0]?.type!=='bubble'||list[0].style==='text')return;open(t("Lưu kiểu thoại"),`<label>${t("Tên kiểu")}<input id="preset-name" maxlength="60" value="${t("Kiểu thoại của tôi")}"></label>${buttons([['confirm-style',t("Lưu kiểu")]])}`);return;}
  if(id==='save-layout'){open(t("Lưu bố cục"),`<label>${t("Tên bố cục")}<input id="preset-name" maxlength="60" value="${t("Bố cục của tôi")}"></label>${buttons([['confirm-layout',t("Lưu bố cục")]])}`);return;}
  if(id==='confirm-style'||id==='confirm-layout'){const name=$('preset-name').value.trim();if(!name)return;const value=id==='confirm-style'?copy(items()[0]):Object.fromEntries(['layout','cells','dividers','panels','spacing','radius','borderColor','borderWidth','borderStyle'].filter(k=>s().page[k]!==undefined).map(k=>[k,copy(s().page[k])]));if(id==='confirm-style'){delete value.group;delete value.id;}b.change(()=>{s().project.meta??={};const key=id==='confirm-style'?'styles':'layouts';s().project.meta[key]??=[];s().project.meta[key].push({id:uid(),name,value});});dialog.close();return;}
  if(id==='frames')return framesDialog();
@@ -91,9 +91,10 @@ export function installStudio(b) {
   for(const l of lines)shapes+=`<line x1="${ox+l.x1*z}" y1="${oy+l.y1*z}" x2="${ox+l.x2*z}" y2="${oy+l.y2*z}" stroke="#a84482" stroke-dasharray="4 3"/>`;
   const one=items().length===1?items()[0]:null;
   if(one?.type==='bubble'&&one.style!=='thought'&&one.tail!=='none'&&!['sfx','caption','note'].includes(one.style)&&!one.style.startsWith('tag')){const p=tailPoint(one);shapes+=`<circle cx="${ox+p.x*z}" cy="${oy+p.y*z}" r="6" fill="#84cfd1" stroke="#2b4d7d"/>`;}
-  svg.innerHTML=shapes;warning.hidden=true;if(one?.type==='bubble'){measureContext.save();const metrics=drawBubble(measureContext,one);measureContext.restore();warning.hidden=!metrics.overflow;warning.textContent=t("Chữ đang bị cắt. Tăng kích thước thoại, giảm cỡ chữ hoặc bật Tự vừa chữ.");}bar.hidden=!ids.length||Boolean(gesture)||Boolean(editing)||Boolean(state.pointer);
-  if(!bar.hidden){const box=groupBounds(items());bar.style.left=Math.max(8,Math.min(stage.width-270,ox+box.x*z))+'px';bar.style.top=Math.max(6,oy+box.y*z-82)+'px';bar.innerHTML=ids.length>1?`<span>${t("{0} đối tượng", ids.length)}</span>`+buttons([['group',t("Nhóm")],['ungroup',t("Tách")],['copy',t("Chép")],['delete',t("Xóa")]]):buttons(one?.type==='bubble'?[['text',t("Sửa chữ")],['save-style',t("Lưu kiểu")],['duplicate',t("Nhân bản")]]:[['replace',t("Đổi trạng thái")],['favorite','★'],['duplicate',t("Nhân bản")]]);}
-  clearTimeout(viewTimer);viewTimer=setTimeout(()=>{try{localStorage.setItem('comic-view-'+state.project.id,JSON.stringify({page:state.page.id,zoom:state.zoom,autoFit:state.autoFit}));}catch{}},200);
+  svg.innerHTML=shapes;warning.hidden=true;if(one?.type==='bubble'){measureContext.save();const metrics=drawBubble(measureContext,one);measureContext.restore();warning.hidden=!metrics.overflow;warning.textContent=t(one.style==='text'
+    ? "Chữ đang bị cắt. Kéo rộng vùng chữ, giảm cỡ chữ hoặc bật Tự vừa chữ."
+    : "Chữ đang bị cắt. Tăng kích thước thoại, giảm cỡ chữ hoặc bật Tự vừa chữ.");}bar.hidden=!ids.length||Boolean(gesture)||Boolean(editing)||Boolean(state.pointer);
+  if(!bar.hidden){const box=groupBounds(items());bar.style.left=Math.max(8,Math.min(stage.width-270,ox+box.x*z))+'px';bar.style.top=Math.max(6,oy+box.y*z-82)+'px';bar.innerHTML=ids.length>1?`<span>${t("{0} đối tượng", ids.length)}</span>`+buttons([['group',t("Nhóm")],['ungroup',t("Tách")],['copy',t("Chép")],['delete',t("Xóa")]]):buttons(one?.type==='bubble'?[['text',t("Sửa chữ")],...(one.style==='text'?[]:[['save-style',t("Lưu kiểu")]]),['duplicate',t("Nhân bản")]]:[['replace',t("Đổi trạng thái")],['favorite','★'],['duplicate',t("Nhân bản")]]);}
  }
  function tailPoint(i){const direction=i.tail==='left'?-1:i.tail==='center'?0:1;return world(i,i.x+(i.tailPoint?.x??(.5+.30*direction))*i.w,i.y+(i.tailPoint?.y??1)*i.h);}
  function snap(item,disabled=false){lines=[];if(disabled||!$('snap-toggle').checked)return;const {width:WIDTH,height:HEIGHT}=pageSize(s().page);const candidates=[{x:0,y:0,w:WIDTH,h:HEIGHT},...geometry(s().page).panels,...s().page.items.filter(i=>i.id!==item.id&&!i.hidden&&!ids.includes(i.id)).map(bounds)];const box=bounds(item),threshold=6/s().zoom;
@@ -117,7 +118,85 @@ export function installStudio(b) {
  b.stage.addEventListener('dblclick',e=>{if(e.target!==s().canvas)return;const p=point(e),hit=b.hit(p.x,p.y);if(hit?.type==='bubble'){select([hit.id]);editText();e.stopImmediatePropagation();}},true);
  document.addEventListener('keydown',e=>{if($('editor').hidden||document.querySelector('dialog[open]')||e.target.closest('input,textarea,select,[contenteditable]'))return;const mod=e.ctrlKey||e.metaKey,key=e.key.toLowerCase();let cmd=null;if(mod&&key==='c')cmd='copy';if(mod&&key==='v')cmd='paste';if(mod&&key==='g')cmd=e.shiftKey?'ungroup':'group';if(mod&&key==='a'){select(s().page.items.filter(i=>!i.hidden&&!i.locked).map(i=>i.id));e.preventDefault();e.stopImmediatePropagation();return;}if(ids.length>1&&mod&&key==='d')cmd='duplicate';if(ids.length>1&&['arrowleft','arrowright','arrowup','arrowdown'].includes(key)){e.preventDefault();e.stopImmediatePropagation();const step=e.shiftKey?10:1;b.change(()=>items().filter(i=>!i.locked).forEach(i=>{if(key==='arrowleft')i.x-=step;if(key==='arrowright')i.x+=step;if(key==='arrowup')i.y-=step;if(key==='arrowdown')i.y+=step;}));return;}if(ids.length>1&&['delete','backspace'].includes(key))cmd='delete';if(cmd){e.preventDefault();e.stopImmediatePropagation();command(cmd);}},true);
  $('asset-list').addEventListener('click',e=>{const aid=e.target.closest('[data-asset]')?.dataset.asset;if(!aid||!replaceMode)return;const target=items()[0];if(target?.type==='image'){e.stopImmediatePropagation();b.change(()=>target.asset=aid);replaceMode=false;replaceBanner.hidden=true;b.toast(t("Đã đổi ảnh và giữ nguyên vị trí, kích thước."));}},true);
- function pagesDialog(){const pages=s().project.pages;open(t("Trang & chương"),`<p>${t("Kéo thẻ để đổi thứ tự. Đổi tên, chương và trạng thái ngay bên dưới.")}</p><div class="page-manager">${pages.map((p,i)=>`<article draggable="true" data-page-card="${p.id}"><button data-open="${p.id}"><canvas width="135" height="180" data-mini="${p.id}"></canvas><strong>${i+1}. ${esc(p.name||t("Trang {0}", i+1))}</strong></button><label>${t("Tên trang")}<input data-page-field="name" value="${esc(p.name)}" maxlength="80"></label><label>${t("Chương")}<input data-page-field="chapter" value="${esc(p.chapter)}" placeholder="${t("Chương 1")}" maxlength="80"></label><select aria-label="${t("Trạng thái trang")}" data-page-field="status"><option value="draft" ${p.status!=='done'?'selected':''}>${t("Bản nháp")}</option><option value="done" ${p.status==='done'?'selected':''}>${t("Hoàn tất")}</option></select></article>`).join('')}</div>`);body.querySelectorAll('[data-mini]').forEach(c=>b.drawPage(c,s().project.pages.find(p=>p.id===c.dataset.mini)));let dragged;body.ondragstart=e=>{dragged=e.target.closest('[data-page-card]')?.dataset.pageCard;};body.ondragover=e=>e.preventDefault();body.ondrop=e=>{e.preventDefault();const target=e.target.closest('[data-page-card]')?.dataset.pageCard;if(!dragged||!target||dragged===target)return;b.change(()=>{const pages=s().project.pages,from=pages.findIndex(p=>p.id===dragged),to=pages.findIndex(p=>p.id===target);pages.splice(to,0,pages.splice(from,1)[0]);});pagesDialog();};}
+ function pagesDialog(chapter = s().page?.chapter || '') {
+  commitPageEdit();
+  const state = s();
+  const { pages, meta } = state.project;
+  const saved = Array.isArray(meta?.chapters) ? meta.chapters.filter(name => typeof name === 'string') : [];
+  const chapters = [...new Set(['', ...saved, ...pages.map(page => page.chapter || '')])];
+  const visible = pages.filter(page => (page.chapter || '') === chapter);
+  const options = selected => chapters.map(name =>
+    `<option value="${esc(name)}" ${name === selected ? 'selected' : ''}>${esc(name || t("Chưa phân chương"))}</option>`
+  ).join('');
+  open(t("Trang & chương"), `
+    <form id="new-chapter-form" class="chapter-controls">
+      <label>${t("Tên chương mới")}<input name="name" maxlength="80" required placeholder="${t("Chương 1")}"></label>
+      <button class="button outlined" type="submit">${icon('plus', 16)}${t("Tạo chương")}</button>
+    </form>
+    <div class="chapter-controls">
+      <label>${t("Chương")}<select id="chapter-filter">${options(chapter)}</select></label>
+      <button class="button outlined" type="button" id="add-chapter-page" ${pages.length >= 200 ? 'disabled' : ''}>${icon('plus', 16)}${t("Thêm trang vào chương")}</button>
+    </div>
+    <p>${t("{0} trang", visible.length)} · ${t("Kéo thẻ để đổi thứ tự trong chương.")}</p>
+    <div class="page-manager">${visible.map(page => {
+      const index = pages.indexOf(page);
+      return `<article draggable="true" data-page-card="${page.id}">
+        <button type="button" data-open="${page.id}"><canvas width="135" height="180" data-mini="${page.id}"></canvas><strong>${esc(page.name || t("Trang {0}", index + 1))}</strong></button>
+        <label>${t("Tên trang")}<input data-page-field="name" value="${esc(page.name)}" maxlength="80"></label>
+        <label>${t("Chuyển sang chương")}<select data-chapter-page="${page.id}">${options(chapter)}</select></label>
+        <select aria-label="${t("Trạng thái trang")}" data-page-field="status">
+          <option value="draft" ${page.status !== 'done' ? 'selected' : ''}>${t("Bản nháp")}</option>
+          <option value="done" ${page.status === 'done' ? 'selected' : ''}>${t("Hoàn tất")}</option>
+        </select></article>`;
+    }).join('')}</div>
+    ${visible.length ? '' : `<p>${t("Chương này chưa có trang.")}</p>`}`);
+  $('new-chapter-form').onsubmit = event => {
+    event.preventDefault();
+    const name = new FormData(event.currentTarget).get('name').trim().normalize('NFC');
+    if (!name) return;
+    if (!chapters.includes(name)) b.change(() => {
+      state.project.meta ??= {};
+      state.project.meta.chapters = [...saved, name];
+    });
+    pagesDialog(name);
+  };
+  $('chapter-filter').onchange = event => pagesDialog(event.currentTarget.value);
+  $('add-chapter-page').onclick = () => {
+    b.addChapterPage(chapter);
+    pagesDialog(chapter);
+  };
+  const manager = body.querySelector('.page-manager');
+  manager.querySelectorAll('canvas').forEach(canvas => b.drawPage(canvas, pages.find(page => page.id === canvas.dataset.mini)));
+  manager.onchange = event => {
+    const pageId = event.target.dataset.chapterPage;
+    if (!pageId) return;
+    const nextChapter = event.target.value;
+    b.change(() => {
+      const index = pages.findIndex(page => page.id === pageId);
+      const [page] = pages.splice(index, 1);
+      page.chapter = nextChapter;
+      const last = pages.findLastIndex(entry => (entry.chapter || '') === nextChapter);
+      pages.splice(last < 0 ? pages.length : last + 1, 0, page);
+    });
+    pagesDialog(chapter);
+  };
+  let dragged;
+  manager.ondragstart = event => {
+    dragged = event.target.closest('[data-page-card]')?.dataset.pageCard;
+  };
+  manager.ondragover = event => { if (dragged) event.preventDefault(); };
+  manager.ondrop = event => {
+    event.preventDefault();
+    const target = event.target.closest('[data-page-card]')?.dataset.pageCard;
+    if (!dragged || !target || target === dragged) return;
+    b.change(() => {
+      const from = pages.findIndex(page => page.id === dragged);
+      const to = pages.findIndex(page => page.id === target);
+      pages.splice(to, 0, pages.splice(from, 1)[0]);
+    });
+    pagesDialog(chapter);
+  };
+ }
  async function historyDialog(){try{await b.flush();const versions=await b.api(b.endpoint()+'/history');open(t("Phiên bản & khôi phục"),`<p>${t("Tự chụp trước khi sửa, tối đa một lần mỗi 5 phút. Khôi phục tạo thêm bản chụp bảo vệ phiên hiện tại.")}</p>${buttons([['checkpoint',t("Lưu mốc bây giờ")]])}<div class="version-list">${versions.map(v=>`<button class="button outlined" data-version="${v}">${t("{0} · Khôi phục", formatDate(new Date(Number(v.split('.')[0]))))}</button>`).join('')||`<p>${t("Chưa có phiên bản trước.")}</p>`}</div>`);}catch(e){b.toast(e.message);}}
  function templatesDialog(){const meta=s().project.meta||{};open(t("Mẫu của dự án"),`${buttons([['save-layout',t("Lưu bố cục hiện tại")]])}<h3>${t("Bố cục")}</h3>${(meta.layouts||[]).map(v=>`<button class="button outlined" data-layout-preset="${v.id}">${esc(v.name)}</button>`).join('')||`<p>${t("Chưa có bố cục đã lưu.")}</p>`}<h3>${t("Kiểu thoại")}</h3>${(meta.styles||[]).map(v=>`<button class="button outlined" data-style-preset="${v.id}">${esc(v.name)}</button>`).join('')||`<p>${t("Chọn lời thoại → Lưu kiểu trên thanh công cụ nổi.")}</p>`}`);}
  function framesDialog(){const state=s(),cells=cellsOf(state.page);open(t("Sắp xếp & gộp khung"),`<p>${t("Gộp hai ô cạnh nhau có cùng cạnh đầy đủ. Các đối tượng giữ tọa độ; thao tác có thể hoàn tác.")}</p><label>${t("Khung thứ nhất")}<select id="merge-a">${cells.map((_,i)=>`<option value="${i}" ${i===state.panel?'selected':''}>${t("Khung {0}", i+1)}</option>`).join('')}</select></label><label>${t("Khung thứ hai")}<select id="merge-b">${cells.map((_,i)=>`<option value="${i}">${t("Khung {0}", i+1)}</option>`).join('')}</select></label>${buttons([['merge',t("Gộp hai khung")],['delete-frame',t("Xóa khung thứ nhất")],['frame-before',t("Đổi thứ tự hai khung")],['move-frame-content',t("Chuyển nội dung khung 1 → khung 2")]])}<p>${t("Xóa khung sẽ đưa đối tượng trong khung thành đối tượng tự do trên trang.")}</p>`);}
@@ -136,5 +215,5 @@ export function installStudio(b) {
  });
  body.addEventListener('change', commitPageEdit);
  body.addEventListener('click',async e=>{const button=e.target.closest('button');if(!button)return;try{if(button.dataset.open){commitPageEdit();dialog.close();b.focus(button.dataset.open);}if(button.dataset.pro){const id=button.dataset.pro;if(id==='checkpoint'){await b.api(b.endpoint()+'/history',{method:'POST'});await historyDialog();}else if(['merge','delete-frame','frame-before','move-frame-content'].includes(id))frameCommand(id);else command(id);}if(button.dataset.version){await b.api(b.endpoint()+'/history',{method:'POST'});const version=await b.api(b.endpoint()+'/history/'+button.dataset.version);b.change(()=>{s().project.title=version.title;s().project.pages=copy(version.pages);s().project.assets=copy(version.assets);s().project.meta=copy(version.meta||{});b.focus(version.pages[0].id);});dialog.close();b.assets();}if(button.dataset.layoutPreset){const preset=s().project.meta.layouts.find(p=>p.id===button.dataset.layoutPreset);b.change(()=>{const page=s().page;for(const key of ['layout','cells','dividers','panels','spacing','radius','borderColor','borderWidth','borderStyle']){if(preset.value[key]!==undefined)page[key]=copy(preset.value[key]);else delete page[key];}page.items.forEach(i=>i.panel=Math.min(i.panel,geometry(page).panels.length-1));});dialog.close();}if(button.dataset.stylePreset){const preset=s().project.meta.styles.find(p=>p.id===button.dataset.stylePreset);b.change(()=>{const item={...copy(preset.value),id:uid(),x:pageSize(s().page).width/2-preset.value.w/2,y:pageSize(s().page).height/2-preset.value.h/2,free:true,panel:0,locked:false};s().page.items.push(item);ids=[item.id];b.select(item.id);});dialog.close();}}catch(error){b.toast(error.message);}});
- return {paint,snap,translate,clearGuides:()=>{lines=[];},command,editText,selectedIds:()=>ids,reset:()=>{ids=[];replaceMode=false;replaceBanner.hidden=true;},favoritesOnly:false};
+ return {paint,snap,translate,clearGuides:()=>{lines=[];},command,editText,busy:()=>Boolean(gesture||editing),selectedIds:()=>ids,reset:()=>{ids=[];replaceMode=false;replaceBanner.hidden=true;},favoritesOnly:false};
 }

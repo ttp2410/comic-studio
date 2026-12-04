@@ -57,7 +57,82 @@ test('PDF contains a page tree and byte-accurate xref offsets',async()=>{
  for(const [i,row] of text.slice(start).split('\n').slice(3,8).entries()){const offset=Number(row.slice(0,10));assert.ok(text.slice(offset).startsWith(`${i+1} 0 obj`));}
 });
 
-import {drawBubble} from '../public/drawing.js';
+import {drawBubble, drawPage, repeatedTextBounds} from '../public/drawing.js';
+test('free text renders lettering without a bubble and uses the full text area', () => {
+  const drawn = [];
+  const ctx = {
+    measureText: text => ({ width: [...text].length * 8 }),
+    fillText: (...args) => drawn.push(args),
+  };
+  const item = { type: 'bubble', style: 'text', tail: 'none', font: 'hand',
+    fontSize: 16, x: 10, y: 20, w: 80, h: 32, align: 'left', text: 'Đêm yên ả' };
+  assert.deepEqual(drawBubble(ctx, item), { overflow: false, size: 16 });
+  assert.deepEqual(drawn, [[item.text, item.x, 36, item.w]]);
+});
+
+test('free text can draw a rounded background behind its lettering', () => {
+  const drawn = [];
+  const ctx = {
+    beginPath() {},
+    roundRect: (...args) => drawn.push(args),
+    fill() { drawn.push(this.fillStyle); },
+    fillText() { drawn.push(this.fillStyle); },
+    measureText: text => ({ width: [...text].length * 8 }),
+  };
+  drawBubble(ctx, { type: 'bubble', style: 'text', x: 4, y: 8, w: 100, h: 50,
+    text: 'Title', fontSize: 22, fill: '#fff7dd', color: '#142025', radius: 12 });
+  assert.deepEqual(drawn, [[4, 8, 100, 50, 12], '#fff7dd', '#142025']);
+});
+
+test('a dragged repeating label keeps its relative position across page sizes', () => {
+  const ctx = { save() {}, restore() {}, measureText: () => ({width: 70}) };
+  const style = { text: '@hihihi', corner: 'bottom-right', fontSize: 32, margin: 24 };
+  const page = { w: 900, h: 1200 };
+  const anchored = repeatedTextBounds(ctx, style, page);
+  assert.equal(anchored.x + anchored.w, page.w - 24);
+  assert.equal(anchored.y + anchored.h, page.h - 24);
+  const custom = { ...style, corner: 'custom', position: {x: .25, y: .75} };
+  for (const target of [page, { w: 1280, h: 720 }]) {
+    const bounds = repeatedTextBounds(ctx, custom, target);
+    assert.equal(bounds.x, bounds.left + bounds.travelX * .25);
+    assert.equal(bounds.y, bounds.top + bounds.travelY * .75);
+  }
+});
+
+test('a repeating label can reach the gutter without leaving the page', () => {
+  const ctx = { save() {}, restore() {}, measureText: () => ({width: 70}) };
+  const page = { w: 900, h: 1200 };
+  const style = { text: '@hihihi', corner: 'custom', fontSize: 32, position: {x: .5, y: -.01} };
+  const onPage = repeatedTextBounds(ctx, style, page);
+  assert.ok(onPage.y >= 0 && onPage.y < 24);
+  style.position.y = -999;
+  assert.equal(repeatedTextBounds(ctx, style, page).y, 0);
+});
+
+test('legacy per-panel text renders only once per page', () => {
+  const originalPath = globalThis.Path2D;
+  globalThis.Path2D = class {
+    moveTo() {}
+    lineTo() {}
+    closePath() {}
+  };
+  try {
+    const labels = [];
+    const ctx = new Proxy({
+      canvas: { width: 900, height: 1200 },
+      measureText: () => ({ width: 70 }),
+      fillText: text => labels.push(text),
+    }, { get: (target, key) => key in target ? target[key] : () => {} });
+    drawPage(ctx, { layout: 'classic', items: [] }, () => null, {
+      repeatedText: { text: '@hihihi', scope: 'frame', allowOverflow: true },
+    });
+    assert.deepEqual(labels, ['@hihihi']);
+  } finally {
+    if (originalPath) globalThis.Path2D = originalPath;
+    else delete globalThis.Path2D;
+  }
+});
+
 test('Vietnamese decomposed input renders as complete NFC graphemes',()=>{
  const drawn=[];
  const ctx=new Proxy({measureText:s=>({width:[...s].length*8}),fillText:s=>drawn.push(s)},{get:(obj,key)=>key in obj?obj[key]:()=>{}});

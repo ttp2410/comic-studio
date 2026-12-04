@@ -30,6 +30,9 @@ use tokio::{
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 use uuid::Uuid;
 
+#[cfg(debug_assertions)]
+mod dev;
+
 const JSON_LIMIT: usize = 8 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 24 * 1024 * 1024;
 const APP_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'";
@@ -116,6 +119,9 @@ struct CreateProject {
     title: Option<String>,
     folder_id: Option<Uuid>,
     layout: Option<String>,
+    chapter: Option<String>,
+    #[serde(default)]
+    meta: Value,
 }
 #[derive(Deserialize)]
 struct SaveProject {
@@ -128,9 +134,12 @@ struct SaveProject {
     assets: Vec<Value>,
 }
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Folder {
     id: Uuid,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_id: Option<Uuid>,
 }
 
 struct Catalog {
@@ -147,6 +156,8 @@ struct Studio {
     preview_slots: Semaphore,
     jobs: Mutex<HashMap<Uuid, Arc<Mutex<ExportJob>>>>,
     recent_exports: Mutex<HashMap<Uuid, PathBuf>>,
+    #[cfg(debug_assertions)]
+    live: Option<dev::LiveReload>,
 }
 
 struct ExportJob {
@@ -229,23 +240,81 @@ async fn scan_projects(path: &Path, into: &mut HashMap<Uuid, PathBuf>) -> io::Re
     Ok(())
 }
 
+async fn flatten_folders(root: &Path, catalog: &Catalog) -> io::Result<bool> {
+    let mut nested: Vec<_> = catalog
+        .folders
+        .values()
+        .filter(|(path, folder)| path.parent() != Some(root) || folder.parent_id.is_some())
+        .collect();
+    // Move the deepest directories first so every source path stays valid.
+    nested.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (path, folder) in &nested {
+        let mut names = vec![folder.name.as_str()];
+        let mut seen = HashSet::from([folder.id]);
+        let mut parent_id = folder.parent_id;
+        while let Some(id) = parent_id.filter(|id| seen.insert(*id)) {
+            let Some((_, parent)) = catalog.folders.get(&id) else {
+                break;
+            };
+            names.push(&parent.name);
+            parent_id = parent.parent_id;
+        }
+        names.reverse();
+        let flat = Folder {
+            id: folder.id,
+            name: names.join(" · "),
+            parent_id: None,
+        };
+        let target = if path.parent() == Some(root) {
+            path.to_path_buf()
+        } else {
+            let target = root.join(format!("{}-{}", folder_name(&flat.name, flat.id), flat.id));
+            if target.try_exists()? {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("Folder already exists at {}", target.display()),
+                ));
+            }
+            fs::rename(path, &target).await?;
+            target
+        };
+        // A failed write leaves the old parent ID in place for a retry on startup.
+        save(&target.join("folder.json"), &flat)
+            .await
+            .map_err(|error| io::Error::other(error.1))?;
+    }
+    Ok(!nested.is_empty())
+}
+
 async fn catalog_at(root: &Path) -> io::Result<Catalog> {
     let folders_root = root.join("folders");
     fs::create_dir_all(&folders_root).await?;
+    let catalog = scan_catalog(root, &folders_root).await?;
+    if flatten_folders(&folders_root, &catalog).await? {
+        return scan_catalog(root, &folders_root).await;
+    }
+    Ok(catalog)
+}
+
+async fn scan_catalog(root: &Path, folders_root: &Path) -> io::Result<Catalog> {
     let mut catalog = Catalog {
         projects: HashMap::new(),
         folders: HashMap::new(),
     };
     scan_projects(root, &mut catalog.projects).await?;
-    let mut entries = fs::read_dir(folders_root).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let path = entry.path();
-        if !entry.file_type().await?.is_dir() {
-            continue;
-        }
-        if let Ok(folder) = load::<Folder>(&path.join("folder.json")).await {
-            scan_projects(&path, &mut catalog.projects).await?;
-            catalog.folders.insert(folder.id, (path, folder));
+    let mut pending = vec![folders_root.to_path_buf()];
+    while let Some(parent) = pending.pop() {
+        let mut entries = fs::read_dir(parent).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if !entry.file_type().await?.is_dir() {
+                continue;
+            }
+            if let Ok(folder) = load::<Folder>(&path.join("folder.json")).await {
+                scan_projects(&path, &mut catalog.projects).await?;
+                pending.push(path.clone());
+                catalog.folders.insert(folder.id, (path, folder));
+            }
         }
     }
     Ok(catalog)
@@ -291,7 +360,18 @@ fn file_response(bytes: impl Into<Body>, content_type: &'static str, asset: bool
         .into_response()
 }
 
-fn static_file(path: &str) -> Option<Response> {
+async fn static_file(path: &str) -> Option<Response> {
+    #[cfg(debug_assertions)]
+    if path == "/dev-reload.js" {
+        let script = fs::read(dev::source_root()?.join("public/dev-reload.js"))
+            .await
+            .ok()?;
+        return Some(file_response(
+            script,
+            "text/javascript; charset=utf-8",
+            false,
+        ));
+    }
     let (bytes, kind): (&'static [u8], &str) = match path {
         "/" => (
             include_bytes!("../public/index.html"),
@@ -353,6 +433,26 @@ fn static_file(path: &str) -> Option<Response> {
         ),
         _ => return None,
     };
+    #[cfg(debug_assertions)]
+    if let Some(root) = dev::source_root() {
+        let name = if path == "/" {
+            "index.html"
+        } else {
+            path.trim_start_matches('/')
+        };
+        if let Ok(latest) = fs::read(root.join("public").join(name)).await {
+            if path == "/" {
+                let mut html = String::from_utf8_lossy(&latest).into_owned();
+                let position = html.find("</head>").unwrap_or(html.len());
+                html.insert_str(
+                    position,
+                    "<script type=\"module\" src=\"/dev-reload.js\"></script>\n",
+                );
+                return Some(file_response(html, kind, false));
+            }
+            return Some(file_response(latest, kind, false));
+        }
+    }
     Some(file_response(bytes, kind, false))
 }
 
@@ -434,20 +534,25 @@ async fn list_projects(studio: &Studio) -> Result<Response> {
     Ok(ok(json!(projects)))
 }
 
+async fn comic_folder_path(studio: &Studio, id: Option<Uuid>) -> Result<PathBuf> {
+    let Some(id) = id else {
+        return Ok(studio.data.clone());
+    };
+    studio
+        .catalog
+        .read()
+        .await
+        .folders
+        .get(&id)
+        .map(|(path, _)| path.clone())
+        .ok_or_else(Failure::missing)
+}
+
 async fn create_project(studio: &Studio, body: Body) -> Result<Response> {
     let input: CreateProject = decode(body).await?;
+    let _write_guard = studio.writes.lock().await;
     let id = Uuid::new_v4();
-    let parent = match input.folder_id {
-        Some(folder) => studio
-            .catalog
-            .read()
-            .await
-            .folders
-            .get(&folder)
-            .map(|(path, _)| path.clone())
-            .ok_or_else(Failure::missing)?,
-        None => studio.data.clone(),
-    };
+    let parent = comic_folder_path(studio, input.folder_id).await?;
     let layout = input
         .layout
         .as_deref()
@@ -460,6 +565,21 @@ async fn create_project(studio: &Studio, body: Body) -> Result<Response> {
         .unwrap_or("classic");
     let name = title(input.title, "Truyện chưa đặt tên");
     let path_name = parent.join(id.to_string());
+    let mut page = json!({
+        "id":Uuid::new_v4(), "layout":layout, "panels":[], "items":[],
+        "chapter":title(input.chapter, "")
+    });
+    for key in [
+        "borderColor",
+        "borderWidth",
+        "borderStyle",
+        "radius",
+        "spacing",
+    ] {
+        if let Some(value) = input.meta["frameDefaults"].get(key) {
+            page[key] = value.clone();
+        }
+    }
     let project = Project {
         id,
         export_folder: Some(folder_name(&name, id)),
@@ -467,9 +587,13 @@ async fn create_project(studio: &Studio, body: Body) -> Result<Response> {
         title: name,
         folder_id: input.folder_id,
         updated_at: Utc::now().to_rfc3339(),
-        pages: vec![json!({"id":Uuid::new_v4(),"layout":layout,"panels":[],"items":[]})],
+        pages: vec![page],
         assets: vec![],
-        meta: json!({}),
+        meta: if input.meta.is_object() {
+            input.meta
+        } else {
+            json!({})
+        },
     };
     fs::create_dir_all(path_name.join("assets")).await?;
     save(&path_name.join("project.json"), &project).await?;
@@ -750,17 +874,7 @@ async fn project_request(
                 }
                 Some("move") => {
                     let folder = input["folderId"].as_str().map(uuid).transpose()?;
-                    let parent = match folder {
-                        Some(folder) => studio
-                            .catalog
-                            .read()
-                            .await
-                            .folders
-                            .get(&folder)
-                            .map(|(path, _)| path.clone())
-                            .ok_or_else(Failure::missing)?,
-                        None => studio.data.clone(),
-                    };
+                    let parent = comic_folder_path(studio, folder).await?;
                     let target = parent.join(id.to_string());
                     project.folder_id = folder;
                     project.updated_at = Utc::now().to_rfc3339();
@@ -937,8 +1051,19 @@ async fn begin_export(studio: &Studio, project: Project, body: Body) -> Result<R
         started: Instant::now(),
         closed: false,
     };
-    fs::create_dir_all(&job.staging).await?;
     let mut jobs = studio.jobs.lock().await;
+    #[cfg(debug_assertions)]
+    if studio
+        .live
+        .as_ref()
+        .is_some_and(dev::LiveReload::is_draining)
+    {
+        return Err(Failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Máy chủ đang cập nhật. Thử lại sau giây lát.".into(),
+        ));
+    }
+    fs::create_dir_all(&job.staging).await?;
     jobs.retain(|_, entry| {
         if let Ok(entry) = entry.try_lock() {
             if entry.started.elapsed() > Duration::from_secs(1800) {
@@ -1068,15 +1193,30 @@ async fn route(
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
     if parts.method == Method::GET {
-        if let Some(file) = static_file(path) {
+        if let Some(file) = static_file(path).await {
             return Ok(file);
         }
     }
     let path: Vec<_> = path.trim_start_matches('/').split('/').collect();
     match (parts.method, path.as_slice()) {
-        (Method::GET, ["api", "runtime"]) => Ok(ok(
-            json!({"engine":"rust","version":env!("CARGO_PKG_VERSION"),"canOpenFolder":can_open_folder}),
-        )),
+        (Method::GET, ["api", "runtime"]) => {
+            #[cfg(debug_assertions)]
+            let live_reload = studio.live.is_some();
+            #[cfg(not(debug_assertions))]
+            let live_reload = false;
+            Ok(ok(json!({
+                "engine":"rust","version":env!("CARGO_PKG_VERSION"),
+                "canOpenFolder":can_open_folder,"liveReload":live_reload,
+            })))
+        }
+        #[cfg(debug_assertions)]
+        (Method::POST, ["api", "dev-revision"]) => {
+            let live = studio.live.as_ref().ok_or_else(Failure::missing)?;
+            let input: Value = decode(body).await?;
+            Ok(ok(
+                json!({"revision":live.revision(input["busy"].as_bool() == Some(true))}),
+            ))
+        }
         (Method::GET, ["api", "projects"]) => list_projects(&studio).await,
         (Method::POST, ["api", "projects"]) => create_project(&studio, body).await,
         (method, ["api", "projects", id, rest @ ..]) => {
@@ -1100,8 +1240,16 @@ async fn route(
             if name.is_empty() {
                 return Err(Failure::bad("Nhập tên thư mục."));
             }
+            if !input["parentId"].is_null() {
+                return Err(Failure::bad("Các thư mục nằm cùng một cấp."));
+            }
+            let _write_guard = studio.writes.lock().await;
             let id = Uuid::new_v4();
-            let folder = Folder { id, name };
+            let folder = Folder {
+                id,
+                name,
+                parent_id: None,
+            };
             let path = studio
                 .data
                 .join("folders")
@@ -1115,6 +1263,47 @@ async fn route(
                 .folders
                 .insert(id, (path, folder.clone()));
             Ok(created(encode(folder)?))
+        }
+        (Method::PATCH, ["api", "folders", id]) => {
+            let id = uuid(id)?;
+            let input: Value = decode(body).await?;
+            let name = title(input["name"].as_str().map(str::to_owned), "");
+            if name.is_empty() {
+                return Err(Failure::bad("Nhập tên thư mục."));
+            }
+            let _write_guard = studio.writes.lock().await;
+            let mut catalog = studio.catalog.write().await;
+            let (path, folder) = catalog.folders.get_mut(&id).ok_or_else(Failure::missing)?;
+            let renamed = Folder {
+                name,
+                ..folder.clone()
+            };
+            save(&path.join("folder.json"), &renamed).await?;
+            *folder = renamed;
+            Ok(ok(encode(folder)?))
+        }
+        (Method::DELETE, ["api", "folders", id]) => {
+            let id = uuid(id)?;
+            let _write_guard = studio.writes.lock().await;
+            let mut catalog = studio.catalog.write().await;
+            let (path, folder) = catalog.folders.get(&id).ok_or_else(Failure::missing)?;
+            let mut entries = fs::read_dir(path).await?;
+            while let Some(entry) = entries.next_entry().await? {
+                if entry.file_name() != "folder.json" {
+                    return Err(Failure::conflict(
+                        "Chỉ xóa được thư mục trống. Hãy chuyển truyện ra trước.",
+                    ));
+                }
+            }
+            drop(entries);
+            let metadata = path.join("folder.json");
+            fs::remove_file(&metadata).await?;
+            if let Err(error) = fs::remove_dir(path).await {
+                save(&metadata, folder).await?;
+                return Err(error.into());
+            }
+            catalog.folders.remove(&id);
+            Ok(ok(json!({})))
         }
         (Method::POST, ["api", "folders", id, "finder"]) => {
             let path = studio
@@ -1142,13 +1331,21 @@ fn path_env(var: &str, default: &str) -> io::Result<PathBuf> {
     std::path::absolute(path)
 }
 
-#[tokio::main]
-async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let data = path_env("COMIC_DATA_DIR", "data")?;
-    let exports = path_env("COMIC_EXPORT_DIR", "exports")?;
+fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let port = env::var("PORT")
         .unwrap_or_else(|_| "4173".into())
         .parse::<u16>()?;
+    #[cfg(debug_assertions)]
+    if dev::supervise(port)? {
+        return Ok(());
+    }
+    run_server(port)
+}
+
+#[tokio::main]
+async fn run_server(port: u16) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let data = path_env("COMIC_DATA_DIR", "data")?;
+    let exports = path_env("COMIC_EXPORT_DIR", "exports")?;
     let bind_ip = env::var_os("COMIC_BIND_IP")
         .map(|value| {
             value
@@ -1194,6 +1391,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         preview_slots: Semaphore::new(2),
         jobs: Mutex::new(HashMap::new()),
         recent_exports: Mutex::new(HashMap::new()),
+        #[cfg(debug_assertions)]
+        live: dev::LiveReload::new(),
     });
     let url = format!("http://localhost:{port}");
     println!("Comic Studio · Rust · {url}");
@@ -1207,16 +1406,57 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             }
         });
     }
+    let (shutdown, shutdown_requested) = tokio::sync::watch::channel(false);
+    #[cfg(debug_assertions)]
+    if let Some(mut stopped) = dev::worker_shutdown() {
+        let studio = studio.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            let _ = stopped.wait_for(|closed| *closed).await;
+            // Give browsers a chance to report active editing before switching builds.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            loop {
+                let jobs = studio.jobs.lock().await;
+                let active_export = jobs.values().any(|job| {
+                    job.try_lock().map_or(true, |job| {
+                        job.started.elapsed() <= Duration::from_secs(1800)
+                    })
+                });
+                if !active_export
+                    && !studio
+                        .live
+                        .as_ref()
+                        .is_some_and(dev::LiveReload::browser_busy)
+                {
+                    if let Some(live) = &studio.live {
+                        live.start_draining();
+                    }
+                    let _ = shutdown.send(true);
+                    break;
+                }
+                drop(jobs);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+    }
     let router = Router::new().fallback(route).with_state(studio);
     let mut servers = JoinSet::new();
     for listener in listeners {
         let service = router
             .clone()
             .into_make_service_with_connect_info::<SocketAddr>();
-        servers.spawn(async move { axum::serve(listener, service).await });
+        let mut requested = shutdown_requested.clone();
+        servers.spawn(async move {
+            axum::serve(listener, service)
+                .with_graceful_shutdown(async move {
+                    let _ = requested.wait_for(|requested| *requested).await;
+                })
+                .await
+        });
     }
-    if let Some(result) = servers.join_next().await {
+    while let Some(result) = servers.join_next().await {
         result??;
     }
+    drop(shutdown);
     Ok(())
 }

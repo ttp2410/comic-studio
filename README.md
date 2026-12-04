@@ -125,6 +125,8 @@ Replace the example IP with your host computer's LAN address, then open the addr
 
 ## Development
 
+`cargo run` reloads the browser after frontend edits and rebuilds the local server after Rust edits. Comic Studio waits for active editing and saves before refreshing.
+
 Build an optimized release binary.
 
 ```sh

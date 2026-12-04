@@ -3,7 +3,7 @@ import { installStudio } from './studio.js';
 import {zipStore,rasterPdf,selectedPageIndexes} from './exports.js';
 import { icon, languageFlag } from './icons.js';
 import { uid } from './ids.js';
-import { fonts, drawPage, drawBubble, includesPoint, localPoint, bubbleStyles } from './drawing.js';
+import { fonts, drawPage, drawBubble, includesPoint, localPoint, bubbleStyles, repeatedTextBounds } from './drawing.js';
 import { WIDTH, HEIGHT, layouts, clamp, geometry, panelPath, spacingOf, dividerValues, adjustedDivider, adjustedSpacing, frameBorder, splitCells, pageSize, pageSizes, resizePage } from './geometry.js';
 
 const $ = (id) => document.getElementById(id);
@@ -60,6 +60,7 @@ let savedRevision = 0;
 let past = [];
 let future = [];
 let drawFrame;
+let viewTimer;
 
 const translateStatic = bindStaticCopy(document.documentElement);
 const languageControls = document.querySelectorAll('[data-language]');
@@ -186,6 +187,8 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) flushSave().catch(() => {});
 });
 window.addEventListener('beforeunload', (event) => {
+  rememberHomeView();
+  saveEditorView();
   if (savedRevision !== revision) {
     void flushSave().catch(() => {});
     event.preventDefault();
@@ -290,11 +293,29 @@ function getImage(id) {
 }
 
 function draw() {
-  if (page() && !$('editor').hidden) drawPage(ctx, page(), getImage, {
-    guides: true, panel: selectedPanel, item: selection, zoom,
-    editLayout: tool === 'layout', divider: currentDivider, theme: canvasTheme
-  });
+  if (page() && !$('editor').hidden) {
+    drawPage(ctx, page(), getImage, {
+      guides: true, panel: selectedPanel, item: selection, zoom,
+      editLayout: tool === 'layout', divider: currentDivider, theme: canvasTheme,
+      repeatedText: project.meta?.repeatedText
+    });
+    scheduleViewSave();
+  }
   pro?.paint();
+}
+
+function saveEditorView() {
+  if (!page() || $('editor').hidden) return;
+  try {
+    localStorage.setItem('comic-view-' + project.id, JSON.stringify({
+      page: activePage, zoom, autoFit, left: stage.scrollLeft, top: stage.scrollTop
+    }));
+  } catch {}
+}
+
+function scheduleViewSave() {
+  clearTimeout(viewTimer);
+  viewTimer = setTimeout(saveEditorView, 200);
 }
 
 function scheduleDraw() {
@@ -330,7 +351,7 @@ function paintSheet(id) {
     sheet.width = scaledWidth;
     sheet.height = scaledHeight;
   }
-  drawPage(sheet.getContext('2d'), model, getImage);
+  drawPage(sheet.getContext('2d'), model, getImage, { repeatedText: project.meta?.repeatedText });
 }
 
 function drawThumbnails() {
@@ -340,7 +361,8 @@ function drawThumbnails() {
 function renderPages() {
   const index = project.pages.findIndex(entry => entry.id === activePage);
   $('page-heading').textContent = nameOfPage(index);
-  $('work-context').textContent=`${page().status==='done'?t("Hoàn tất"):t("Đang làm")} · ${nameOfPage(index)}${page().name?' · '+page().name:''}`;
+  $('work-context').textContent = [page().status === 'done' ? t("Hoàn tất") : t("Đang làm"),
+    page().chapter, nameOfPage(index), page().name].filter(Boolean).join(' · ');
   $('new-page').disabled = project.pages.length >= maxPages;
   $('copy-page').disabled = project.pages.length >= maxPages;
   $('delete-page').disabled = project.pages.length <= 1;
@@ -528,7 +550,32 @@ function field(name, label, content) {
 }
 
 function input(name, label, value, attrs = '') {
+  const isPixel = label.endsWith('(px)') || name === 'fontSize' || name === 'repeatSize';
+  if (isPixel && attrs.includes('type="number"')) {
+    return `<div class="field pixel-field"><span>${label}</span><div class="pixel-controls">
+      <input data-pixel-range ${attrs.replace('type="number"', 'type="range"')} value="${escapeHtml(value)}" aria-label="${label}">
+      <input data-field="${name}" data-pixel-number ${attrs} value="${escapeHtml(value)}" aria-label="${t("{0} (nhập số)", label)}">
+    </div></div>`;
+  }
   return field(name, label, `<input FIELD value="${escapeHtml(value)}" ${attrs}>`);
+}
+
+function syncPixelSlider(control) {
+  const slider = control.closest('.pixel-controls')?.querySelector('[data-pixel-range]');
+  if (slider && Number.isFinite(control.valueAsNumber)) slider.value = control.value;
+}
+
+for (const type of ['input', 'change']) {
+  document.addEventListener(type, event => {
+    const control = event.target;
+    if (!(control instanceof HTMLInputElement)) return;
+    if (control.matches('[data-pixel-number]')) syncPixelSlider(control);
+    if (!control.matches('[data-pixel-range]')) return;
+    const number = control.closest('.pixel-controls').querySelector('[data-pixel-number]');
+    number.value = control.value;
+    number.dispatchEvent(new Event(type, { bubbles: true }));
+    if (type === 'change') delete number.dataset.edited;
+  });
 }
 
 function select(name, label, value, options) {
@@ -548,12 +595,17 @@ const borderLabels = () => ({solid:t("Nét liền"),dashed:t("Nét đứt"),dott
 const borderKeys = ['borderColor', 'borderWidth', 'borderStyle'];
 const rangeNumber = (min, max, step = 1) => `type="number" min="${min}" max="${max}" step="${step}"`;
 
+function textLayerLabel(item) {
+  if (item.style === 'text') return t("Chữ tự do");
+  return bubbleStyles[item.style]?.tag ? 'Tag' : t("Lời thoại");
+}
+
 function renderLayers() {
   if (!page()) return;
   const entries = [...page().items.filter(item => item.background && !item.free),
     ...page().items.filter(item => !item.background && !item.free), ...page().items.filter(item => item.free)].reverse();
   $('layer-list').innerHTML = entries.length ? entries.map(item => {
-    const name = item.type === 'bubble' ? item.text || t("Lời thoại") : assetOf(item.asset)?.state || t("Ảnh");
+    const name = item.type === 'bubble' ? item.text || textLayerLabel(item) : assetOf(item.asset)?.state || t("Ảnh");
     return `<div class="layer-row ${item.hidden ? 'layer-hidden' : ''}" data-layer="${item.id}" data-selected="${selection === item.id}">
       <button type="button" class="layer-select" data-select-layer="${item.id}" aria-pressed="${selection === item.id}">${icon(item.type === 'bubble' ? 'bubble' : 'image', 15)}<span>${escapeHtml(name)}</span><small>${item.background ? t("Nền") : item.free ? t("Trang") : 'K' + (item.panel + 1)}</small></button>
       <button type="button" class="layer-control" data-layer-action="hidden" aria-label="${item.hidden ? t("Hiện") : t("Ẩn")} ${escapeHtml(name)}" title="${item.hidden ? t("Hiện lớp") : t("Ẩn lớp")}">${icon(item.hidden ? 'eyeOff' : 'eye', 14)}</button>
@@ -636,23 +688,35 @@ function renderInspector() {
       ${fold("Thiết lập trang", pageFields)}`;
     return;
   }
-  titleNode.textContent = item.type === 'bubble' ? (bubbleStyles[item.style]?.tag ? 'Tag' : t("Lời thoại")) : item.background ? t("Ảnh nền") : t("Ảnh");
+  titleNode.textContent = item.type === 'bubble' ? textLayerLabel(item) : item.background ? t("Ảnh nền") : t("Ảnh");
   const lockedSize = item.locked ? ' disabled' : '';
   const sizes = `<p class="property-caption">${t("{0} · Mũi tên: 1 px · Shift: 10 px", item.free ? t("Căn theo trang") : t("Căn theo khung {0}", item.panel + 1))}</p><div class="alignment-controls">${['left','center','right','top','middle','bottom'].map((key,i)=>`<button type="button" class="icon-button outlined" data-align="${key}" title="${[t("Căn trái"),t("Căn giữa ngang"),t("Căn phải"),t("Căn trên"),t("Căn giữa dọc"),t("Căn dưới")][i]}" aria-label="${[t("Căn trái"),t("Căn giữa ngang"),t("Căn phải"),t("Căn trên"),t("Căn giữa dọc"),t("Căn dưới")][i]}" ${item.locked ? 'disabled' : ''}>${icon('align'+key)}</button>`).join('')}</div><div class="fields">${input('x','X (px)',Math.round(item.x),rangeNumber(-1800,1800) + lockedSize)}${input('y','Y (px)',Math.round(item.y),rangeNumber(-2400,2400) + lockedSize)}${input('w', t("Rộng (px)"), Math.round(item.w), rangeNumber(25, 1800) + lockedSize)}${input('h', t("Cao (px)"), Math.round(item.h), rangeNumber(25, 2400) + lockedSize)}</div>`;
   const placement = select('placement', t("Hiển thị"), item.free ? 'page' : 'frame', {page:t("Tự do trên trang"),frame:t("Cắt theo khung")});
   if (item.type === 'bubble') {
+    const freeText = item.style === 'text';
     const availableFonts = fontLabels();
+    const textField = field('text', t("Nội dung"), `<textarea FIELD maxlength="1000" rows="3" placeholder="${t(freeText ? "Nhập chữ…" : "Viết lời thoại…")}">${escapeHtml(item.text)}</textarea>`);
+    const fontFields = `<div class="fields">${select('font', 'Font', item.font, {...availableFonts, ...(!availableFonts[item.font] && fonts[item.font] ? {[item.font]: fonts[item.font].name + t(" · Font cũ")} : {})})}${input('fontSize', t("Cỡ chữ"), item.fontSize || 32, rangeNumber(10,160))}</div>`;
+    const rotation = `<div class="rotation-row">${input('rotation',t("Góc xoay (°)"),Math.round((item.rotation || 0)*10)/10,rangeNumber(-180,180,.1))}${action('rotateLeft','rotate','−15°')}${action('rotateRight','rotate','+15°')}${action('resetRotation','undo','0°')}</div>`;
     const typography = `<div class="fields">${select('align', t("Căn chữ"), item.align || 'center', {left:t("Trái"),center:t("Giữa"),right:t("Phải")})}
-      ${input('textPadding',t("Lề chữ (px)"),item.textPadding ?? 12,rangeNumber(0,100))}${input('lineHeight', t("Giãn dòng"), item.lineHeight ?? 1.18, rangeNumber(.9, 2.5, .01))}</div>
+      ${input('textPadding',t("Lề chữ (px)"),item.textPadding ?? (freeText ? 0 : 12),rangeNumber(0,100))}${input('lineHeight', t("Giãn dòng"), item.lineHeight ?? 1.18, rangeNumber(.9, 2.5, .01))}</div>
       <div class="inspector-actions">${action('bold', 'type', t("In đậm"), Boolean(item.bold))}${action('italic', 'type', t("In nghiêng"), Boolean(item.italic))}
-      ${action('autoFit', 'fit', t("Tự vừa chữ"), item.autoFit !== false)}${action('defaultFont','type',t("Dùng font này cho thoại mới"))}</div>`;
+      ${action('autoFit', 'fit', t("Tự vừa chữ"), item.autoFit !== false)}${freeText ? '' : action('defaultFont','type',t("Dùng font này cho thoại mới"))}</div>`;
+    if (freeText) {
+      inspector.innerHTML = `${textField}${fontFields}
+        ${input('color', t("Màu chữ"), item.color || '#142025', 'type="color"')}${opacityField(item)}
+        <div class="inspector-actions">${action('toggleTextBackground', 'panel', t("Nền chữ"), Boolean(item.fill))}</div>
+        ${item.fill ? `<div class="fields">${input('fill', t("Màu nền"), item.fill, 'type="color"')}${input('radius', t("Bo góc (px)"), item.radius ?? 10, rangeNumber(0, 160))}</div>` : ''}
+        ${placement}${rotation}${fold("Căn chữ & kiểu chữ", typography)}${fold("Vị trí & kích thước", sizes)}
+        <p class="context-tip">${t("Chuột phải để nhân bản, sắp lớp hoặc xóa.")}</p>`;
+      return;
+    }
     const appearance = `<div class="fields">${select('style', t("Mẫu thoại"), item.style, bubbleLabels())}
       ${input('radius',t("Bo góc (px)"),item.radius ?? 18,rangeNumber(0,120))}${input('tailCurve',t("Độ cong đuôi"),item.tailCurve ?? .5,rangeNumber(0,1,.05))}${select('tail', t("Đuôi"), item.tail, {left:t("Trái"),center:t("Giữa"),right:t("Phải"),none:t("Không đuôi")})}
       ${input('color', t("Màu chữ"), item.color || '#142025', 'type="color"')}${input('fill', t("Màu nền"), item.fill || '#ffffff', 'type="color"')}
       ${input('outline', t("Màu viền"), item.outline || '#142025', 'type="color"')}${input('stroke', t("Viền (px)"), item.stroke ?? 4, rangeNumber(0, 24))}</div>${opacityField(item)}`;
-    inspector.innerHTML = `${field('text', t("Nội dung"), `<textarea FIELD maxlength="1000" rows="3" placeholder="${t("Viết lời thoại…")}">${escapeHtml(item.text)}</textarea>`)}
-      <div class="fields">${select('font', 'Font', item.font, {...availableFonts, ...(!availableFonts[item.font] && fonts[item.font] ? {[item.font]: fonts[item.font].name + t(" · Font cũ")} : {})})}${input('fontSize', t("Cỡ chữ"), item.fontSize || 32, rangeNumber(10,160))}</div><div class="font-sample" style="font-family:${escapeHtml((fonts[item.font] || fonts.hand).css)}">${t("Tiếng Việt — Ắ Ề Ỡ Ự · Một ngày mới!")}</div>${isDialogue(item) ? `<div class="inspector-actions">${action('applyDialogueFont','type',t("Áp dụng font cho toàn bộ thoại"))}</div>` : ''}
-      ${`<div class="placement-switch" role="group" aria-label="${t("Phạm vi lời thoại")}">${action('speechFree','pages',t("Ra ngoài khung"),Boolean(item.free))}${action('speechClip','panel',t("Cắt trong khung"),!item.free)}</div>`}<p class="property-caption">${t("Tự do: vượt khung · Cắt: chỉ hiện bên trong khung {0}.", item.panel+1)}</p><div class="rotation-row">${input('rotation',t("Góc xoay (°)"),Math.round((item.rotation || 0)*10)/10,rangeNumber(-180,180,.1))}${action('rotateLeft','rotate','−15°')}${action('rotateRight','rotate','+15°')}${action('resetRotation','undo','0°')}</div>${fold("Căn chữ & kiểu chữ", typography)}${bubbleStyles[item.style]?.tag ? `<div class="fields">${input('fill',t("Màu tag"),item.fill || '#ffffff','type="color"')}${input('color',t("Màu chữ"),item.color || '#142025','type="color"')}${input('outline',t("Màu viền"),item.outline || '#142025','type="color"')}${input('stroke',t("Độ dày viền (px)"),item.stroke ?? 2,rangeNumber(0,24))}${item.style === 'tag' ? input('radius',t("Bo góc tag (px)"),item.radius ?? 12,rangeNumber(0,120)) : ''}</div>` : fold("Bong bóng & màu sắc", appearance)}${fold("Vị trí & kích thước", sizes)}`;
+    inspector.innerHTML = `${textField}${fontFields}<div class="font-sample" style="font-family:${escapeHtml((fonts[item.font] || fonts.hand).css)}">${t("Tiếng Việt — Ắ Ề Ỡ Ự · Một ngày mới!")}</div>${isDialogue(item) ? `<div class="inspector-actions">${action('applyDialogueFont','type',t("Áp dụng font cho toàn bộ thoại"))}</div>` : ''}
+      <div class="placement-switch" role="group" aria-label="${t("Phạm vi lời thoại")}">${action('speechFree','pages',t("Ra ngoài khung"),Boolean(item.free))}${action('speechClip','panel',t("Cắt trong khung"),!item.free)}</div><p class="property-caption">${t("Tự do: vượt khung · Cắt: chỉ hiện bên trong khung {0}.", item.panel+1)}</p>${rotation}${fold("Căn chữ & kiểu chữ", typography)}${bubbleStyles[item.style]?.tag ? `<div class="fields">${input('fill',t("Màu tag"),item.fill || '#ffffff','type="color"')}${input('color',t("Màu chữ"),item.color || '#142025','type="color"')}${input('outline',t("Màu viền"),item.outline || '#142025','type="color"')}${input('stroke',t("Độ dày viền (px)"),item.stroke ?? 2,rangeNumber(0,24))}${item.style === 'tag' ? input('radius',t("Bo góc tag (px)"),item.radius ?? 12,rangeNumber(0,120)) : ''}</div>` : fold("Bong bóng & màu sắc", appearance)}${fold("Vị trí & kích thước", sizes)}`;
   } else {
     inspector.innerHTML = `<p class="selection-note">${escapeHtml(assetOf(item.asset)?.state || t("Ảnh trên trang"))}</p>
       <div class="frame-actions">${action('cover', 'fit', t("Phủ kín khung"))}${action('contain', 'image', t("Vừa toàn bộ ảnh"))}</div>
@@ -701,6 +765,11 @@ function translateRecoveryNotice(note) {
 }
 
 function openProject(next, navigate = true) {
+  const route = `#truyen/${next.id}`;
+  if (navigate && window.location.hash !== route) {
+    rememberHomeView();
+    window.history.pushState(null, '', route);
+  }
   project = normalizeText(next);
   try{localStorage.setItem("comic-recent-project",project.id);}catch{}
   document.querySelector('.recovery-notice')?.remove();
@@ -718,7 +787,6 @@ function openProject(next, navigate = true) {
   revision = savedRevision = 0;
   $('home').hidden = true;
   $('editor').hidden = false;
-  if (navigate && window.location.hash !== `#truyen/${project.id}`) window.history.pushState(null, '', `#truyen/${project.id}`);
   setTool('select');
   chooseView('assets', false);
   $('asset-search').value = '';
@@ -730,6 +798,10 @@ function openProject(next, navigate = true) {
     $('zoom-value').textContent = `${Math.round(zoom * 100)}%`;
     stage.scrollTop = 0;
     scrollToPage();
+  }
+  if (view?.page === activePage && Math.abs(view.zoom - zoom) < 0.001) {
+    if (Number.isFinite(view.left)) stage.scrollLeft = view.left;
+    if (Number.isFinite(view.top)) stage.scrollTop = view.top;
   }
 }
 
@@ -805,7 +877,7 @@ function splitFrame(axis, ratio=.5, policy='fit') {
   toast(t("Đã chia khung. Kéo đường chia hoặc hai đầu để chỉnh; ⌘/Ctrl+Z để hoàn tác."));
 }
 
-function addPage(copy = false) {
+function addPage(copy = false, chapter) {
   if (!project || project.pages.length >= maxPages) return;
   change(() => {
     const index = project.pages.findIndex((entry) => entry.id === activePage);
@@ -813,7 +885,14 @@ function addPage(copy = false) {
       ? { ...structuredClone(page()), id: uid() }
       : { ...structuredClone(page()), id: uid(), items: [] };
     if (copy) entry.items.forEach((item) => { item.id = uid(); });
-    project.pages.splice(index + 1, 0, entry);
+    else if (project.meta?.frameDefaults) applyFrameDefaults(entry, project.meta.frameDefaults);
+    let insertAt = index + 1;
+    if (chapter !== undefined) {
+      Object.assign(entry, { chapter, name: '', status: 'draft' });
+      const last = project.pages.findLastIndex(candidate => (candidate.chapter || '') === chapter);
+      insertAt = last >= 0 ? last + 1 : project.pages.length;
+    }
+    project.pages.splice(insertAt, 0, entry);
     choosePage(entry.id);
   });
   scrollToPage();
@@ -853,6 +932,47 @@ function panelTarget(index) {
   return { panel, index: index ?? 0 };
 }
 
+function focusTextField() {
+  setPanel('properties', true);
+  const text = inspector.querySelector('textarea');
+  text?.focus();
+  text?.select();
+}
+
+function addFreeText(point, edit = true) {
+  const current = page();
+  if (!current) return;
+  const { width, height } = pageSize(current);
+  const w = Math.min(360, width);
+  const h = Math.min(110, height);
+  const center = point ?? { x: width / 2, y: height / 2 };
+  const panel = panelAt(center.x, center.y);
+  setTool('select');
+  change(() => place({
+    id: uid(),
+    type: 'bubble',
+    style: 'text',
+    free: true,
+    panel: panel >= 0 ? panel : (selectedPanel ?? 0),
+    x: clamp(center.x - w / 2, 0, width - w),
+    y: clamp(center.y - h / 2, 0, height - h),
+    w, h,
+    text: t("Nhập chữ…"),
+    font: 'hand',
+    fontSize: 48,
+    align: 'left',
+    lineHeight: 1.18,
+    textPadding: 8,
+    color: '#142025',
+    stroke: 0,
+    tail: 'none',
+    autoFit: false
+  }));
+  if (edit) focusTextField();
+}
+
+$('add-free-text').addEventListener('click', () => addFreeText());
+
 function addBubble(index = selectedPanel, style = 'modern', point) {
   const preset = bubbleStyles[style];
   if (!page() || !preset) return;
@@ -870,12 +990,7 @@ function addBubble(index = selectedPanel, style = 'modern', point) {
     bold: preset.bold ?? true, italic: preset.italic ?? false, color: preset.color || (style === 'sfx' ? '#ffffff' : '#142025'),
     fill: preset.fill || '#ffffff', align: preset.align || 'center'
   }));
-  const text = inspector.querySelector('textarea');
-  if (!point) {
-    setPanel('properties', true);
-    text.focus();
-    text.select();
-  }
+  if (!point) focusTextField();
 }
 
 async function addAsset(id, index = selectedPanel, position, background = false) {
@@ -974,6 +1089,11 @@ $('page-size-form').addEventListener('submit', event => {
 
 const inspectorActions = {
   pageSize: showPageSize,
+  toggleTextBackground: () => {
+    const item = selected();
+    if (item?.type !== 'bubble' || item.style !== 'text') return;
+    change(() => { item.fill = item.fill ? null : '#fff7dd'; });
+  },
   applyDialogueFont: () => {
     const item = selected();
     if (!item || !isDialogue(item)) return;
@@ -1143,7 +1263,10 @@ function changeInspectorValue(control, commit = true) {
     });
     if (!local && current.panels?.[selectedPanel]?.[property] === undefined) {
       const linked = inspector.querySelector(`[data-field="panel${key.slice(4)}"]`);
-      if (linked) linked.value = value;
+      if (linked) {
+        linked.value = value;
+        syncPixelSlider(linked);
+      }
     }
   } else if (key === 'panelFill' || key === 'panelRadius') {
     const property = key === 'panelFill' ? 'fill' : 'radius';
@@ -1171,6 +1294,7 @@ function changeInspectorValue(control, commit = true) {
       const radiusInput = inspector.querySelector('[data-field="panelRadius"]');
       if (radiusInput && current.panels?.[selectedPanel]?.radius === undefined) {
         radiusInput.defaultValue = radiusInput.value = value;
+        syncPixelSlider(radiusInput);
       }
     }
   } else if (key === 'dividerStart' || key === 'dividerEnd') {
@@ -1198,6 +1322,7 @@ function changeInspectorValue(control, commit = true) {
         });
         const linked = inspector.querySelector(`[data-field="${other}"]`);
         linked.defaultValue = linked.value = Math.round(item[other]);
+        syncPixelSlider(linked);
       }
     } else if (value !== item[key]) {
       update(() => { item[key] = value; });
@@ -1206,6 +1331,7 @@ function changeInspectorValue(control, commit = true) {
   if (numeric && commit) {
     control.value = Number(value.toFixed(2));
     control.defaultValue = control.value;
+    syncPixelSlider(control);
   }
 }
 
@@ -1502,6 +1628,7 @@ onCanvas('dblclick', (event) => {
 
 const dragTypes = [
   { id: 'asset-list', selector: '[data-asset]', key: 'asset', mime: assetMime },
+  { id: 'add-free-text', selector: '[data-bubble]', key: 'bubble', mime: bubbleMime },
   { id: 'tag-list', selector: '[data-bubble]', key: 'bubble', mime: bubbleMime },
   { id: 'bubble-list', selector: '[data-bubble]', key: 'bubble', mime: bubbleMime },
   { id: 'layout-list', selector: '[data-layout]', key: 'layout', mime: layoutMime }
@@ -1537,7 +1664,10 @@ onCanvas('drop', (event) => {
   const point = position(event);
   const index = panelAt(point.x, point.y);
   if (index < 0 && drag.mime !== bubbleMime) return;
-  if (drag.mime === bubbleMime) addBubble(index < 0 ? 0 : index, value, point);
+  if (drag.mime === bubbleMime) {
+    if (value === 'text') addFreeText(point, false);
+    else addBubble(index < 0 ? 0 : index, value, point);
+  }
   else void addAsset(value, index, point);
 });
 
@@ -1657,7 +1787,10 @@ document.addEventListener('keydown', (event) => {
     }, !event.repeat);
     for (const key of ['x','y']) {
       const control = inspector.querySelector(`[data-field="${key}"]`);
-      if (control) control.value = Math.round(item[key]);
+      if (control) {
+        control.value = Math.round(item[key]);
+        syncPixelSlider(control);
+      }
     }
     return;
   }
@@ -1813,21 +1946,82 @@ $('import-form').addEventListener('submit', async (event) => {
 });
 
 let viewingTrash = false;
+function folderOptions() {
+  return folders.map(folder =>
+    `<option value="${folder.id}">${escapeHtml(folder.name)}</option>`).join('');
+}
+
+function setCreateFolder(id = '') {
+  $('create-folder').innerHTML = `<option value="" disabled>${t("Chọn thư mục")}</option>` + folderOptions();
+  $('create-folder').value = id;
+}
+
+function selectHomeFolder(id) {
+  currentFolder = id || null;
+  viewingTrash = false;
+  renderHome();
+  rememberHomeView();
+}
+
+function rememberHomeView() {
+  if ($('home').hidden || window.location.hash || document.documentElement.classList.contains('booting')) return;
+  const dashboard = { folder: currentFolder, trash: viewingTrash, top: scrollY };
+  const saved = history.state?.dashboard;
+  if (saved?.folder === dashboard.folder && saved.trash === dashboard.trash && saved.top === dashboard.top) return;
+  history.replaceState({ ...history.state, dashboard }, '');
+}
+
+function restoreHomeView(fallback = null) {
+  const saved = history.state?.dashboard;
+  viewingTrash = Boolean(saved?.trash);
+  currentFolder = viewingTrash ? null : saved ? saved.folder : fallback;
+  return saved?.top ?? 0;
+}
+
+history.scrollRestoration = 'manual';
+
+let dashboardScrollTimer;
+window.addEventListener('scroll', () => {
+  clearTimeout(dashboardScrollTimer);
+  dashboardScrollTimer = setTimeout(rememberHomeView, 150);
+}, { passive: true });
+
+window.addEventListener('pagehide', () => {
+  if (document.documentElement.classList.contains('booting')) return;
+  rememberHomeView();
+  saveEditorView();
+});
+
 function renderHome() {
   const active = folders.find(folder => folder.id === currentFolder);
-  const visible = libraryProjects.filter(entry => Boolean(entry.trashed) === viewingTrash);
-  const filtered = active && !viewingTrash ? visible.filter(entry => entry.folderId === active.id) : visible;
-  $('home-projects-heading').textContent = viewingTrash ? t("Thùng rác") : active ? active.name : t("Tất cả truyện");
-  document.querySelector('.home-hero').hidden = viewingTrash;
-  document.querySelector('.home-templates').hidden = viewingTrash;
+  const folderNames = new Map(folders.map(folder => [folder.id, folder.name]));
+  const folderLocation = entry => {
+    const name = escapeHtml(folderNames.get(entry.folderId) || t("Không có thư mục"));
+    return `${icon('folder', 14)} <span title="${name}">${name}</span>`;
+  };
+  const workspaceLabel = t("Không gian làm việc");
+  const sectionTitle = viewingTrash ? t("Thùng rác") : active?.name || t("Tất cả truyện");
+  $('home-path').innerHTML = active || viewingTrash
+    ? `<button type="button" data-home-location>${workspaceLabel}</button>${icon('chevronRight', 13)}<span aria-current="page">${escapeHtml(sectionTitle)}</span>`
+    : `<span aria-current="page">${icon('layouts', 16)} ${workspaceLabel}</span>`;
+  $('home-projects-heading').textContent = sectionTitle;
   $('trash-projects').setAttribute('aria-current', viewingTrash ? 'page' : 'false');
-  $('home-project-count').textContent = t("{0} truyện", filtered.length);
-  $('folder-finder').hidden = !canOpenFolder || !active || viewingTrash;
   if (active || viewingTrash) $('all-projects').removeAttribute('aria-current');
   else $('all-projects').setAttribute('aria-current', 'page');
-  $('folder-list').innerHTML = folders.map(folder => `<button type="button" class="nav-button" data-folder="${folder.id}" ${folder.id === currentFolder ? 'aria-current="page"' : ''}>
+  $('folder-finder').hidden = !canOpenFolder || !active || viewingTrash;
+  const comicCounts = new Map();
+  for (const entry of libraryProjects) {
+    if (!entry.trashed) comicCounts.set(entry.folderId, (comicCounts.get(entry.folderId) || 0) + 1);
+  }
+  $('folder-list').innerHTML = folders.map(folder => `<button type="button" class="nav-button" data-folder="${folder.id}" aria-keyshortcuts="Shift+F10" title="${escapeHtml(folder.name)}" ${folder.id === currentFolder ? 'aria-current="page"' : ''}>
     ${icon('folder', 16)} <span class="nav-name">${escapeHtml(folder.name)}</span>
-    <span class="nav-count">${libraryProjects.filter(entry => !entry.trashed && entry.folderId === folder.id).length}</span></button>`).join('');
+    <span class="nav-count">${comicCounts.get(folder.id) || 0}</span></button>`).join('');
+  document.querySelector('.home-hero').hidden = viewingTrash;
+  document.querySelector('.home-templates').hidden = viewingTrash;
+  $('home-list-section').classList.toggle('home-list-leading', viewingTrash);
+  const list = $('home-projects');
+  const filtered = libraryProjects.filter(entry => viewingTrash ? entry.trashed : !entry.trashed && (!active || entry.folderId === active.id));
+  $('home-project-count').textContent = filtered.length === 1 ? t("Một truyện") : t("{0} truyện", filtered.length);
   let lastId;try{lastId=localStorage.getItem('comic-recent-project');}catch{}
   const recent=filtered.find(entry=>entry.id===lastId)||filtered[0];
   $('resume-project').hidden=!recent;$('resume-meta').hidden=!recent;
@@ -1835,32 +2029,46 @@ function renderHome() {
   $('home-eyebrow').textContent=recent?(recent.completedPages===recent.pages?t("DỰ ÁN ĐÃ HOÀN TẤT"):t("TIẾP TỤC ĐANG LÀM")):t("KHÔNG GIAN SÁNG TÁC");
   $('home-title').textContent=recent?recent.title:t("Câu chuyện bắt đầu từ đây.");
   $('home-description').textContent=recent?t("Trở lại trang đang vẽ. Ý tưởng của bạn vẫn ở đây."):t("Chọn bố cục, thêm nhân vật và kể câu chuyện theo cách của bạn.");
-  if(recent){$('resume-project').dataset.project=recent.id;$('resume-meta').innerHTML=`<span>${t("{0} trang", recent.pages)}</span><span>${t("{0}/{1} trang đánh dấu xong", recent.completedPages||0, recent.pages)}</span><time data-saved-at="${escapeHtml(recent.updatedAt)}" title="${escapeHtml(formatDate(new Date(recent.updatedAt)))}">${t("Lưu {0}", timeAgo(recent.updatedAt))}</time>`;}
-  const list = $('home-projects');
+  if (recent) {
+    $('resume-project').dataset.project = recent.id;
+    $('resume-meta').innerHTML = `<span>${t("{0} trang", recent.pages)}</span>
+      <span>${t("{0}/{1} trang đánh dấu xong", recent.completedPages || 0, recent.pages)}</span>
+      <time data-saved-at="${escapeHtml(recent.updatedAt)}" title="${escapeHtml(formatDate(new Date(recent.updatedAt)))}">${t("Lưu {0}", timeAgo(recent.updatedAt))}</time>
+      ${active ? '' : `<span class="comic-location">${folderLocation(recent)}</span>`}`;
+  }
   if (!filtered.length) {
     list.innerHTML = `<div class="empty-projects"><div><strong>${viewingTrash ? t("Thùng rác đang trống") : active ? t("Thư mục đang trống") : t("Chưa có truyện")}</strong>
-      <p>${viewingTrash ? t("Dự án đã xóa sẽ xuất hiện ở đây để khôi phục.") : active ? t("Tạo truyện để bắt đầu trong thư mục này.") : t("Tạo truyện hoặc chọn một bố cục bên dưới.")}</p></div>
-      <button type="button" class="button outlined" data-empty-create ${viewingTrash ? 'hidden' : ''}>${icon('plus', 16)} ${t("Tạo truyện")}</button></div>`;
+      <p>${viewingTrash ? t("Truyện đã xóa sẽ xuất hiện ở đây để khôi phục.") : t("Tạo truyện hoặc chọn một bố cục bên dưới.")}</p></div></div>`;
     return;
   }
   list.innerHTML = filtered.map(entry => {
     const updated = new Date(entry.updatedAt);
-    const done=entry.completedPages||0;const complete=done===entry.pages;
-    const date=Number.isNaN(updated.valueOf())?'':formatDate(updated);
-    return `<div class="project-card"><button type="button" data-project="${entry.id}" class="project-tile" aria-label="${escapeHtml(entry.title)}">
-      <span class="tile-preview"><canvas width="135" height="180" data-preview="${Object.hasOwn(layouts, entry.layout) ? entry.layout : 'classic'}" aria-hidden="true"></canvas></span>
-      <span class="tile-details"><span class="project-state ${complete?'complete':''}">${entry.trashed?t("Trong thùng rác"):complete?t("Hoàn tất"):t("Đang làm")}</span><strong title="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</strong><small>${t("{0} trang · {1} trang đánh dấu xong", entry.pages, done)}</small><time data-saved-at="${escapeHtml(entry.updatedAt)}" title="${escapeHtml(date)}">${t("Lưu {0}", timeAgo(entry.updatedAt))}</time></span></button><button type="button" class="project-more icon-button" data-project-menu="${entry.id}" aria-haspopup="menu" aria-label="${t("Thao tác với {0}", escapeHtml(entry.title))}" title="${t("Thao tác dự án")}">⋯</button></div>`;
+    const done = entry.completedPages || 0;
+    const date = Number.isNaN(updated.valueOf()) ? '' : formatDate(updated);
+    const locationId = `comic-location-${entry.id}`;
+    return `<div class="project-card">
+      <button type="button" data-project="${entry.id}" class="project-tile" aria-label="${escapeHtml(entry.title)}"${active ? '' : ` aria-describedby="${locationId}"`}>
+        <span class="tile-preview"><canvas width="135" height="180" data-preview="${Object.hasOwn(layouts, entry.layout) ? entry.layout : 'classic'}" aria-hidden="true"></canvas></span>
+        <span class="tile-details">
+          <strong title="${escapeHtml(entry.title)}">${escapeHtml(entry.title)}</strong>
+          ${active ? '' : `<small class="comic-location" id="${locationId}">${folderLocation(entry)}</small>`}
+          <small>${t("{0} trang · {1} trang đánh dấu xong", entry.pages, done)}</small>
+          <time data-saved-at="${escapeHtml(entry.updatedAt)}" title="${escapeHtml(date)}">${t("Lưu {0}", timeAgo(entry.updatedAt))}</time>
+        </span>
+      </button>
+      <button type="button" class="project-more icon-button" data-project-menu="${entry.id}" aria-haspopup="menu" aria-label="${t("Thao tác với {0}", escapeHtml(entry.title))}" title="${t("Thao tác truyện")}">⋯</button>
+    </div>`;
   }).join('');
   paintLayoutPreviews(list);
 }
 
-async function loadHome() {
-  [folders, libraryProjects] = await Promise.all([api('/api/folders'), api('/api/projects')]);
+async function loadHome(ready) {
+  [folders, libraryProjects] = await Promise.all([api('/api/folders'), api('/api/projects'), ready]);
   if (!folders.some(folder => folder.id === currentFolder)) currentFolder = null;
   libraryProjects=normalizeText(libraryProjects);
-  folders=normalizeText(folders);
+  folders = normalizeText(folders).sort((a, b) => a.name.localeCompare(b.name));
   renderHome();
-  for (const id of ['hero-create', 'hero-folder']) $(id).disabled = false;
+  for (const id of ['hero-create', 'new-folder']) $(id).disabled = false;
 }
 
 function formMessage(form, message) {
@@ -1875,26 +2083,270 @@ function formMessage(form, message) {
   node.hidden = !message;
 }
 
+const repeatStyleKey = 'comic-last-repeated-text';
+const settingsPreviews = new WeakMap();
+const repeatCorners = () => ({
+  'bottom-right': t("Dưới phải"), 'bottom-left': t("Dưới trái"),
+  'top-right': t("Trên phải"), 'top-left': t("Trên trái"), custom: t("Tự đặt")
+});
+
+function lastRepeatStyle() {
+  try { return JSON.parse(localStorage.getItem(repeatStyleKey)); }
+  catch { return null; }
+}
+
+function renderProjectSettings(form, model) {
+  const repeat = model?.meta?.repeatedText || {};
+  const showShared = Boolean(repeat.text);
+  const current = model === project ? page() : model?.pages[0];
+  const defaults = model?.meta?.frameDefaults;
+  const layout = {
+    ...frameBorder(current || {}, -1), radius: current?.radius ?? 0,
+    spacing: spacingOf(current || {}), ...defaults
+  };
+  form.querySelector('[data-project-settings]').innerHTML = `
+    <div class="project-settings-controls">
+    <div class="settings-categories" role="group" aria-label="${t("Thiết lập truyện")}">
+      <button type="button" data-settings-category="layout" aria-pressed="${!showShared}">${icon('layouts', 16)}${t("Bố cục & khung")}</button>
+      <button type="button" data-settings-category="shared" aria-pressed="${showShared}">${icon('pages', 16)}${t("Nội dung dùng chung")}</button>
+    </div>
+    <section class="project-setting" data-settings-section="shared" ${showShared ? '' : 'hidden'}>
+      <h3>${t("Chữ lặp lại")}</h3>
+      ${input('repeatText', t("Nội dung"), repeat.text || '', 'maxlength="100" placeholder="@hihihi"')}
+      <small class="repeat-scope-note">${t("Hiện một lần trên mỗi trang.")}</small>
+      ${select('repeatCorner', t("Vị trí"), repeat.corner || 'bottom-right', repeatCorners())}
+      <input type="hidden" data-field="repeatX" value="${escapeHtml(repeat.position?.x ?? 1)}">
+      <input type="hidden" data-field="repeatY" value="${escapeHtml(repeat.position?.y ?? 1)}">
+      <div class="fields">${select('repeatFont', 'Font', repeat.font || 'hand', fontLabels())}
+        ${input('repeatSize', t("Cỡ chữ"), repeat.fontSize ?? 32, rangeNumber(10,160))}</div>
+      <div class="fields">
+        ${input('repeatColor', t("Màu chữ"), repeat.color || '#142025', 'type="color"')}
+        <div class="project-setting-row">
+          <label><input type="checkbox" data-field="repeatBackground" ${repeat.fill ? 'checked' : ''}> ${t("Nền chữ")}</label>
+          <input type="color" data-field="repeatFill" aria-label="${t("Màu nền")}" value="${escapeHtml(repeat.fill || '#fff7dd')}">
+        </div>
+      </div>
+      <button type="button" class="button outlined" data-reuse-repeat ${lastRepeatStyle()?.text ? '' : 'hidden'}>${t("Dùng lại chữ lặp lần trước")}</button>
+    </section>
+    <section class="project-setting" data-settings-section="layout" ${showShared ? 'hidden' : ''}>
+      <label><input type="checkbox" data-field="applyFrameDefaults"> ${t("Áp dụng cho tất cả trang trong truyện")}</label>
+      ${input('projectSpacing', t("Lề và khe (px)"), layout.spacing, rangeNumber(0,80,.1))}
+      <div class="fields">${input('frameColor', t("Màu viền"), layout.borderColor, 'type="color"')}
+        ${input('frameWidth', t("Độ dày viền (px)"), layout.borderWidth, rangeNumber(0,32,.5))}</div>
+      <div class="fields">${select('frameStyle', t("Kiểu viền"), layout.borderStyle, borderLabels())}
+        ${input('frameRadius', t("Bo góc (px)"), layout.radius, rangeNumber(0,160))}</div>
+    </section>
+    </div>
+    <figure class="project-settings-preview">
+      <figcaption>
+        <strong>${t("Xem trước bố cục")}</strong>
+        <span data-preview-hint></span>
+      </figcaption>
+      <div class="project-preview-surface">
+        <canvas tabindex="0" aria-label="${t("Xem trước vị trí chữ lặp")}" aria-keyshortcuts="ArrowUp ArrowDown ArrowLeft ArrowRight"></canvas>
+      </div>
+    </figure>`;
+  setupProjectPreview(form, current);
+}
+
+function readProjectSettings(form, sample = false) {
+  const get = key => form.querySelector(`[data-field="${key}"]`);
+  const value = key => get(key).value;
+  const numberInRange = (key, fallback) => {
+    const control = get(key);
+    const number = control.valueAsNumber;
+    return clamp(Number.isFinite(number) ? number : fallback, Number(control.min), Number(control.max));
+  };
+  const text = value('repeatText').trim().normalize('NFC');
+  const corner = value('repeatCorner');
+  const position = corner === 'custom' ? {
+    x: Number(value('repeatX')) || 0,
+    y: Number(value('repeatY')) || 0
+  } : null;
+  return {
+    repeatedText: text || sample ? {
+      text: text || '@hihihi', corner, font: value('repeatFont'),
+      fontSize: numberInRange('repeatSize', 32), color: value('repeatColor'),
+      fill: get('repeatBackground').checked ? value('repeatFill') : null,
+      ...(position ? { position } : {})
+    } : null,
+    frameDefaults: get('applyFrameDefaults').checked ? {
+      borderColor: value('frameColor'), borderWidth: numberInRange('frameWidth', 4),
+      borderStyle: value('frameStyle'), radius: numberInRange('frameRadius', 0),
+      spacing: numberInRange('projectSpacing', 24)
+    } : null
+  };
+}
+
+function setupProjectPreview(form, source) {
+  const paper = form.querySelector('.project-settings-preview canvas');
+  const drawing = paper.getContext('2d');
+  const get = key => form.querySelector(`[data-field="${key}"]`);
+  let scene, drag;
+
+  function render() {
+    const { repeatedText, frameDefaults } = readProjectSettings(form, true);
+    const shared = form.querySelector('[data-settings-category="shared"]').getAttribute('aria-pressed') === 'true';
+    const hasText = Boolean(get('repeatText').value.trim());
+    form.querySelector('[data-preview-hint]').textContent = shared
+      ? t("Kéo chữ để đặt vị trí. Dùng phím mũi tên để chỉnh nhẹ.")
+      : t("Xem trước lề trang, khe giữa khung và viền.");
+    paper.toggleAttribute('data-preview-draggable', shared);
+    paper.tabIndex = shared ? 0 : -1;
+    const model = source ? { ...source, items: [], panels: structuredClone(source.panels || []) }
+      : { layout: $('create-layout').value, items: [], panels: [] };
+    if (frameDefaults) applyFrameDefaults(model, frameDefaults);
+    const { size, panels } = geometry(model);
+    model.panels = panels.map((_, index) => ({ ...model.panels[index], fill: model.panels[index]?.fill ||
+      ['#e7f3f3', '#eef0f8', '#f4edf4'][index % 3] }));
+    const scale = Math.min(420 / size.width, 510 / size.height);
+    const width = Math.round(size.width * scale), height = Math.round(size.height * scale);
+    if (paper.width !== width || paper.height !== height) {
+      paper.width = width;
+      paper.height = height;
+    }
+    drawPage(drawing, model, () => null, { repeatedText: shared || hasText ? repeatedText : null });
+    const bounds = repeatedTextBounds(drawing, repeatedText, { w: size.width, h: size.height });
+    if (shared) {
+      drawing.save();
+      drawing.scale(paper.width / size.width, paper.height / size.height);
+      drawing.strokeStyle = '#24888e';
+      drawing.lineWidth = 1 / scale;
+      drawing.setLineDash([3 / scale, 2 / scale]);
+      drawing.strokeRect(bounds.x - 1, bounds.y - 1, bounds.w + 2, bounds.h + 2);
+      drawing.restore();
+    }
+    scene = { size, bounds, shared };
+  }
+
+  function point(event) {
+    const rect = paper.getBoundingClientRect();
+    return {
+      x: (event.clientX - rect.left) * scene.size.width / rect.width,
+      y: (event.clientY - rect.top) * scene.size.height / rect.height
+    };
+  }
+
+  function move(x, y, bounds) {
+    get('repeatCorner').value = 'custom';
+    get('repeatX').value = clamp(x, bounds.minU, bounds.maxU).toFixed(4);
+    get('repeatY').value = clamp(y, bounds.minV, bounds.maxV).toFixed(4);
+    render();
+  }
+
+  function dragTo(position) {
+    const { left, top, travelX, travelY } = drag.bounds;
+    move(travelX ? (position.x - drag.dx - left) / travelX : 0,
+      travelY ? (position.y - drag.dy - top) / travelY : 0, drag.bounds);
+  }
+
+  paper.addEventListener('pointerdown', event => {
+    if (!scene.shared || event.button !== 0 || drag) return;
+    const at = point(event);
+    const bounds = scene.bounds;
+    const hit = includesPoint(bounds, at.x, at.y);
+    drag = { id: event.pointerId, bounds, dx: hit ? at.x - bounds.x : bounds.w / 2,
+      dy: hit ? at.y - bounds.y : bounds.h / 2 };
+    paper.focus({ preventScroll: true });
+    paper.setPointerCapture(event.pointerId);
+    if (!hit) dragTo(at);
+  });
+  paper.addEventListener('pointermove', event => {
+    if (drag?.id === event.pointerId) dragTo(point(event));
+  });
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    paper.addEventListener(type, event => { if (drag?.id === event.pointerId) drag = null; });
+  }
+  paper.addEventListener('keydown', event => {
+    const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
+    if (!scene.shared || !delta) return;
+    event.preventDefault();
+    const bounds = scene.bounds;
+    const step = event.shiftKey ? .1 : .02;
+    move(bounds.u + delta[0] * step, bounds.v + delta[1] * step, bounds);
+  });
+  settingsPreviews.set(form, render);
+  render();
+}
+
+function applyFrameDefaults(model, defaults) {
+  const spacing = defaults.spacing === undefined ? undefined : adjustedSpacing(model, defaults.spacing);
+  Object.assign(model, defaults);
+  if (spacing !== undefined) model.spacing = spacing;
+  for (const panel of model.panels || []) {
+    if (!panel) continue;
+    for (const key of [...borderKeys, 'radius']) delete panel[key];
+  }
+}
+
+function rememberRepeatStyle(style) {
+  if (style) {
+    try { localStorage.setItem(repeatStyleKey, JSON.stringify(style)); } catch {}
+  }
+}
+
+for (const id of ['create-form', 'rename-form']) {
+  const form = $(id);
+  for (const type of ['input', 'change']) {
+    form.addEventListener(type, event => {
+      const target = event.target;
+      if (target.closest('[data-settings-section="layout"]') && target.dataset.field && target.dataset.field !== 'applyFrameDefaults') {
+        form.querySelector('[data-field="applyFrameDefaults"]').checked = true;
+      }
+      if (target.matches('[data-field], #create-layout')) settingsPreviews.get(form)?.();
+    });
+  }
+  form.addEventListener('click', event => {
+    const category = event.target.closest('[data-settings-category]')?.dataset.settingsCategory;
+    if (category) {
+      for (const button of form.querySelectorAll('[data-settings-category]')) {
+        button.setAttribute('aria-pressed', button.dataset.settingsCategory === category);
+      }
+      for (const section of form.querySelectorAll('[data-settings-section]')) section.hidden = section.dataset.settingsSection !== category;
+      settingsPreviews.get(form)?.();
+      return;
+    }
+    if (!event.target.closest('[data-reuse-repeat]')) return;
+    const repeat = lastRepeatStyle();
+    if (!repeat?.text) return;
+    for (const [field, key] of Object.entries({
+      repeatText: 'text', repeatCorner: 'corner', repeatFont: 'font',
+      repeatSize: 'fontSize', repeatColor: 'color', repeatFill: 'fill'
+    })) {
+      if (repeat[key] != null) form.querySelector(`[data-field="${field}"]`).value = repeat[key];
+    }
+    form.querySelector('[data-field=repeatX]').value = repeat.position?.x ?? 1;
+    form.querySelector('[data-field=repeatY]').value = repeat.position?.y ?? 1;
+    form.querySelector('[data-field=repeatBackground]').checked = Boolean(repeat.fill);
+    settingsPreviews.get(form)?.();
+  });
+}
+
 function showCreate(layout = 'classic') {
-  if (switching) return;
+  if (viewingTrash || switching) return;
   $('create-title').value = '';
-  $('create-folder').innerHTML = `<option value="">${t("Thư mục gốc")}</option>` + folders.map(folder =>
-    `<option value="${folder.id}">${escapeHtml(folder.name)}</option>`).join('');
-  $('create-folder').value = currentFolder || '';
+  setCreateFolder(currentFolder || '');
   $('create-layout').innerHTML = Object.entries(layouts).map(([key, item]) =>
     `<option value="${key}">${item.name}</option>`).join('');
   $('create-layout').value = layout;
+  $('create-chapter').value = '';
+  renderProjectSettings($('create-form'));
   formMessage($('create-form'), '');
   $('create-dialog').showModal();
   $('create-title').focus();
 }
 
-function showFolder() {
+function showFolder(renameId = null) {
   if (switching) return;
-  $('folder-name').value = '';
+  const folder = folders.find(entry => entry.id === renameId);
+  $('folder-form').dataset.rename = folder?.id || '';
+  $('folder-name').value = folder?.name || '';
+  $('folder-dialog-heading').textContent = folder ? t("Đổi tên thư mục") : t("Tạo thư mục");
+  $('folder-submit').textContent = folder ? t("Lưu tên") : t("Tạo thư mục");
   formMessage($('folder-form'), '');
   $('folder-dialog').showModal();
   $('folder-name').focus();
+  if (folder) $('folder-name').select();
 }
 
 async function dialogTask(dialog, task) {
@@ -1917,7 +2369,7 @@ async function openFromHome(id, navigate = true) {
   if (switching) return;
   switching = true;
   try {
-    const next = await api(`/api/projects/${id}`);
+    const [next] = await Promise.all([api(`/api/projects/${id}`), loadEditorFonts()]);
     openProject(next, navigate);
   } catch (error) {
     toast(error.message);
@@ -1931,13 +2383,16 @@ async function returnHome() {
   switching = true;
   try {
     await flushSave();
+    saveEditorView();
     currentFolder = project?.folderId || null;
+    viewingTrash = false;
     await loadHome();
     $('editor').hidden = true;
     pro?.paint();
     $('home').hidden = false;
     if (window.location.hash) window.history.pushState(null, '', window.location.pathname + window.location.search);
     $('home-projects-heading').scrollIntoView({ block: 'nearest' });
+    rememberHomeView();
   } catch (error) {
     toast(error.message);
   } finally {
@@ -1960,16 +2415,18 @@ window.addEventListener('popstate', async () => {
     if (version !== navigationVersion) return;
     const id = /^#truyen\/([^/]+)$/.exec(window.location.hash)?.[1];
     if (id) {
-      const next = await api(`/api/projects/${id}`);
+      const [next] = await Promise.all([api(`/api/projects/${id}`), loadEditorFonts()]);
       if (version !== navigationVersion) return;
       openProject(next, false);
     } else {
-      currentFolder = project?.folderId || null;
+      saveEditorView();
+      const top = restoreHomeView(project?.folderId || null);
       await loadHome();
       if (version !== navigationVersion) return;
       $('editor').hidden = true;
       pro?.paint();
       $('home').hidden = false;
+      window.scrollTo(0, top);
     }
     document.querySelectorAll('dialog[open]').forEach(dialog => dialog.close());
   } catch (error) {
@@ -1983,18 +2440,22 @@ window.addEventListener('popstate', async () => {
 });
 
 $('show-home').addEventListener('click', returnHome);
-for (const id of ['hero-create']) $(id).addEventListener('click', () => showCreate());
-for (const id of ['new-folder', 'hero-folder']) $(id).addEventListener('click', showFolder);
-$('all-projects').addEventListener('click', () => { viewingTrash = false; currentFolder = null; renderHome(); });
-$('folder-list').addEventListener('click', (event) => {
+$('hero-create').addEventListener('click', () => showCreate());
+$('new-folder').addEventListener('click', () => showFolder());
+$('create-new-folder').addEventListener('click', () => showFolder());
+$('all-projects').addEventListener('click', () => selectHomeFolder(null));
+$('home-path').addEventListener('click', event => {
+  const button = event.target.closest('[data-home-location]');
+  if (button) selectHomeFolder(null);
+});
+$('folder-list').addEventListener('click', event => {
   const id = event.target.closest('[data-folder]')?.dataset.folder;
-  if (id) { viewingTrash = false; currentFolder = id; renderHome(); }
+  if (id) selectHomeFolder(id);
 });
 $('home-projects').addEventListener('click', (event) => {
   const id = event.target.closest('[data-project]')?.dataset.project;
   if (id && viewingTrash) showProjectManagement(id, 'restore');
   else if (id) void openFromHome(id);
-  else if (event.target.closest('[data-empty-create]')) showCreate();
 });
 $('home-layouts').addEventListener('click', (event) => {
   const layout = event.target.closest('[data-home-layout]')?.dataset.homeLayout;
@@ -2005,10 +2466,17 @@ $('create-form').addEventListener('submit', (event) => {
   event.preventDefault();
   const title = $('create-title').value.trim().normalize('NFC');
   if (!title) return;
-  const folderId = $('create-folder').value || null;
+  const folderId = $('create-folder').value;
+  if (!folderId) return;
   const layout = $('create-layout').value;
+  const chapter = $('create-chapter').value.trim().normalize('NFC');
+  const { repeatedText, frameDefaults } = readProjectSettings(event.currentTarget);
+  const meta = {};
+  if (repeatedText) meta.repeatedText = repeatedText;
+  if (frameDefaults) meta.frameDefaults = frameDefaults;
   void dialogTask($('create-dialog'), async () => {
-    openProject(await api('/api/projects', { method: 'POST', json: { title, folderId, layout } }));
+    openProject(await api('/api/projects', { method: 'POST', json: { title, folderId, layout, chapter, meta } }));
+    rememberRepeatStyle(repeatedText);
   });
 });
 
@@ -2017,10 +2485,35 @@ $('folder-form').addEventListener('submit', (event) => {
   const name = $('folder-name').value.trim().normalize('NFC');
   if (!name) return;
   void dialogTask($('folder-dialog'), async () => {
+    const renameId = $('folder-form').dataset.rename;
+    if (renameId) {
+      const renamed = await api(`/api/folders/${renameId}`, { method: 'PATCH', json: { name } });
+      folders = folders.map(folder => folder.id === renamed.id ? renamed : folder).sort((a, b) => a.name.localeCompare(b.name));
+      renderHome();
+      toast(t("Đã đổi tên thư mục."));
+      return;
+    }
     const folder = await api('/api/folders', { method: 'POST', json: { name } });
     folders.push(folder);
-    currentFolder = folder.id;
+    folders.sort((a, b) => a.name.localeCompare(b.name));
+    if ($('create-dialog').open) {
+      setCreateFolder(folder.id);
+      renderHome();
+    } else {
+      selectHomeFolder(folder.id);
+    }
+  });
+});
+
+$('delete-folder-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const id = event.currentTarget.dataset.folder;
+  void dialogTask($('delete-folder-dialog'), async () => {
+    await api(`/api/folders/${id}`, { method: 'DELETE' });
+    folders = folders.filter(folder => folder.id !== id);
+    if (currentFolder === id) currentFolder = null;
     renderHome();
+    toast(t("Đã xóa thư mục."));
   });
 });
 
@@ -2030,30 +2523,65 @@ $('folder-finder').addEventListener('click', async () => {
   catch (error) { toast(error.message); }
 });
 
-$('projects-button').addEventListener('click', () => {
-  if (!project || switching || importing || exporting) return;
+let settingsTarget = null;
+
+function showProjectSettings(model, fromDashboard = false) {
+  settingsTarget = { model, fromDashboard };
   $('project-finder').hidden = !canOpenFolder;
-  $('rename-title').value = project.title;
+  $('rename-title').value = model.title;
+  renderProjectSettings($('rename-form'), model);
   formMessage($('rename-form'), '');
   $('projects-dialog').showModal();
   $('rename-title').focus();
+}
+
+$('projects-button').addEventListener('click', () => {
+  if (project && !switching && !importing && !exporting) showProjectSettings(project);
 });
 
 $('project-finder').addEventListener('click', async () => {
-  try { await api(projectApi() + '/finder', { method: 'POST' }); }
+  if (!settingsTarget) return;
+  try { await api(`/api/projects/${settingsTarget.model.id}/finder`, { method: 'POST' }); }
   catch (error) { formMessage($('rename-form'), error.message); }
 });
 
 $('rename-form').addEventListener('submit', (event) => {
   event.preventDefault();
+  if (!settingsTarget || switching) return;
+  const { model, fromDashboard } = settingsTarget;
   const title = $('rename-title').value.trim().normalize('NFC');
-  if (!title || !project) return;
-  if (title !== project.title) change(() => { project.title = title; });
+  if (!title) return;
+  const { repeatedText, frameDefaults } = readProjectSettings(event.currentTarget);
+  const update = target => {
+    target.title = title;
+    target.meta ??= {};
+    if (repeatedText) target.meta.repeatedText = repeatedText;
+    else delete target.meta.repeatedText;
+    if (frameDefaults) {
+      target.meta.frameDefaults = frameDefaults;
+      target.pages.forEach(entry => applyFrameDefaults(entry, frameDefaults));
+    }
+  };
+  const changed = title !== model.title || frameDefaults ||
+    JSON.stringify(repeatedText) !== JSON.stringify(model.meta?.repeatedText ?? null);
+  if (changed && fromDashboard) {
+    void dialogTask($('projects-dialog'), async () => {
+      const next = structuredClone(model);
+      update(next);
+      await api(`/api/projects/${next.id}`, { method: 'PUT', json: next });
+      rememberRepeatStyle(repeatedText);
+      await loadHome();
+    });
+    return;
+  }
+  if (changed) change(() => update(model));
+  rememberRepeatStyle(repeatedText);
   $('projects-dialog').close();
 });
 
 function updateExportInfo() {
   if (!project || exporting) return;
+  clearExportResult();
   try {
     const indexes = selectedPageIndexes($('export-pages').value, project.pages.length);
     const scale = Number($('export-scale').value);
@@ -2069,15 +2597,16 @@ function updateExportInfo() {
 }
 $('export-pages').addEventListener('input', updateExportInfo);
 $('export-scale').addEventListener('change', updateExportInfo);
+$('export-format').addEventListener('change', updateExportInfo);
+
+function clearExportResult() {
+  for (const id of ['export-path', 'export-copy', 'export-finder']) $(id).hidden = true;
+}
 
 function showExport() {
   if (!project || exporting) return;
   updateExportInfo();
-  $('export-confirm').hidden = false;
   $('export-progress').hidden = true;
-  $('export-path').hidden = true;
-  $('export-copy').hidden = true;
-  $('export-finder').hidden = true;
   $('export-dialog').showModal();
 }
 
@@ -2095,16 +2624,17 @@ async function exportPages() {
   exporting = true;
   const close = $('export-dialog').querySelector('[data-close]');
   const progress = $('export-progress');
-  const button = $('export-confirm');
+  const controls = [close, $('export-confirm'), $('export-pages'), $('export-scale'), $('export-format')];
   const path = projectApi() + '/exports';
   let jobPath;
-  button.disabled = true;
-  close.disabled = true;
+  controls.forEach(control => { control.disabled = true; });
+  clearExportResult();
   try {
     await flushSave();
     const indexes=selectedPageIndexes($('export-pages').value,project.pages.length);
     const scale=Number($('export-scale').value),format=$('export-format').value;
     const pages = structuredClone(indexes.map(i=>project.pages[i]));
+    const repeatedText = structuredClone(project.meta?.repeatedText);
     const documents=[];let documentBytes=0;
     const count = pages.length;
     const sourceAssets = new Map(project.assets.map(asset => [asset.id, asset]));
@@ -2134,7 +2664,7 @@ async function exportPages() {
           originals.set(id, image);
           await image.ready;
         }
-        drawPage(outputCtx, entry, id => originals.get(id)?.image);
+        drawPage(outputCtx, entry, id => originals.get(id)?.image, { repeatedText });
       } finally {
         for (const { image } of originals.values()) image.src = '';
       }
@@ -2152,14 +2682,12 @@ async function exportPages() {
     $('export-path').hidden = false;
     $('export-copy').hidden = false;
     $('export-finder').hidden = !canOpenFolder || !result.finder;
-    button.hidden = true;
   } catch (error) {
     if (jobPath) await api(jobPath, { method: 'DELETE' }).catch(() => {});
     $('export-info').textContent = error.message;
   } finally {
     progress.hidden = true;
-    button.disabled = false;
-    close.disabled = false;
+    controls.forEach(control => { control.disabled = false; });
     exporting = false;
     trimImageCache();
   }
@@ -2193,7 +2721,7 @@ for (const button of document.querySelectorAll('[data-close]')) {
 
 $('import-dialog').addEventListener('cancel', (event) => { if (importing) event.preventDefault(); });
 $('export-dialog').addEventListener('cancel', (event) => { if (exporting) event.preventDefault(); });
-for (const id of ['create-dialog', 'folder-dialog']) {
+for (const id of ['create-dialog', 'folder-dialog', 'delete-folder-dialog']) {
   $(id).addEventListener('cancel', event => { if (switching) event.preventDefault(); });
 }
 
@@ -2203,23 +2731,59 @@ function normalizeText(value) {
   if(value&&typeof value==='object')return Object.fromEntries(Object.entries(value).map(([key,v])=>[key,normalizeText(v)]));
   return value;
 }
+
+function prepareForLiveReload() {
+  const busy = () => importing || exporting || switching || Boolean(pointer) || pro?.busy() ||
+    Boolean(document.querySelector('dialog[open]')) ||
+    Boolean(document.activeElement?.matches('input[data-edited], textarea[data-edited], [contenteditable="true"]'));
+
+  window.addEventListener('comic-dev-reload', ({ detail }) => {
+    detail.busy = Boolean(busy());
+    detail.prepare = async () => {
+      await flushSave();
+      return savedRevision === revision;
+    };
+  });
+}
+
+const uiFontReady = document.fonts.load('16px "Patrick Hand"').catch(() => {});
+let editorFontsReady;
+function loadEditorFonts() {
+  return editorFontsReady ??= Promise.allSettled([
+    uiFontReady,
+    ...['Roboto', 'Be Vietnam Pro', 'Nunito', 'Patrick Hand SC'].map(name => document.fonts.load(`24px "${name}"`))
+  ]);
+}
+
 async function init() {
-  await Promise.all(['Roboto','Be Vietnam Pro','Nunito','Patrick Hand','Patrick Hand SC'].map(name=>document.fonts.load(`24px "${name}"`))).catch(()=>{});
-  await document.fonts.ready;
-  initPresets();
+  const runtimeReady = api('/api/runtime').then(runtime => {
+    canOpenFolder = Boolean(runtime.canOpenFolder);
+    if (runtime.liveReload) prepareForLiveReload();
+  }).catch(() => {});
+  const id = /^#truyen\/([^/]+)$/.exec(window.location.hash)?.[1];
   try {
-    const runtime = await api('/api/runtime').catch(() => null);
-    canOpenFolder = Boolean(runtime?.canOpenFolder);
-    await loadHome();
-    const id = /^#truyen\/([^/]+)$/.exec(window.location.hash)?.[1];
-    if (id && libraryProjects.some(entry => entry.id === id && !entry.trashed)) await openFromHome(id, false);
+    if (id) {
+      const [next] = await Promise.all([api(`/api/projects/${id}`).catch(() => null), runtimeReady, loadEditorFonts()]);
+      if (next) {
+        initPresets();
+        openProject(next, false);
+        cancelAnimationFrame(drawFrame);
+        draw();
+        return;
+      }
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    const top = restoreHomeView();
+    await loadHome(Promise.all([runtimeReady, uiFontReady]));
+    initPresets();
+    if (top) await new Promise(resolve => requestAnimationFrame(resolve));
+    window.scrollTo(0, top);
   } catch (error) {
     $('home-projects').innerHTML = `<p class="muted">${t("{0} Hãy kiểm tra Comic Studio đang chạy rồi tải lại trang.", escapeHtml(error.message))}</p>`;
   } finally {
-    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-    if (project && !$('editor').hidden) { if (autoFit) fitZoom(); draw(); }
     document.documentElement.classList.remove('booting');
     $('boot-screen').remove();
+    requestAnimationFrame(() => { void loadEditorFonts(); });
   }
 }
 
@@ -2242,6 +2806,7 @@ const quickActions = {
   frameManager: () => pro?.command('frames'),
   customSplit: () => pro?.command('split'),
   addSpeech: () => addBubble(selectedPanel ?? 0, 'oval', menuPoint),
+  addText: () => addFreeText(menuPoint),
   freePlacement: () => change(() => { selected().free = !selected().free; if (selected().free) selected().background = false; }),
   addImage: () => { chooseView('assets'); $('import-files').click(); },
   pageSettings: () => {
@@ -2269,21 +2834,22 @@ function openContextMenu(clientX, clientY, point, item, frameIndex) {
   const command = (id, symbol, label, shortcut = '', disabled = false) =>
     `<button type="button" role="menuitem" data-quick="${id}" ${disabled ? 'disabled' : ''} class="${id === 'deleteItem' ? 'danger' : ''}">${icon(symbol,16)}<span>${label}</span><kbd>${shortcut}</kbd></button>`;
   const divider = '<div class="menu-divider" role="separator"></div>';
+  const addText = command('addText','type',t("Thêm chữ tại đây"));
   let contents;
   if (item) {
-    contents = item.type === 'bubble' ? command('editText','type',t("Sửa lời thoại"),'↵')
+    contents = item.type === 'bubble' ? command('editText','type',t(item.style === 'text' ? "Sửa chữ tự do" : "Sửa lời thoại"),'↵')
       : command('cover','fit',t("Phủ kín khung")) + command('contain','image',t("Vừa toàn bộ ảnh")) + command('flip','flip',t("Lật ngang")) + command('lock', item.locked ? 'unlock' : 'lock', item.locked ? t("Mở khóa vị trí") : t("Khóa vị trí"));
     contents += divider + command('copySelection','copy',t("Chép đối tượng"),'⌘ C') + command('pasteSelection','copy',t("Dán vào trang"),'⌘ V') + command('duplicateItem','copy',t("Nhân bản"),'⌘ D') +
       command('front','up',t("Đưa lên trên cùng")) + command('back','down',t("Đưa xuống dưới cùng")) +
       command('freePlacement','panel',item.free ? t("Cắt theo khung") : t("Cho phép ra ngoài khung")) +
-      divider + command('deleteItem','trash',t("Xóa đối tượng"),'⌫');
+      divider + addText + command('deleteItem','trash',t("Xóa đối tượng"),'⌫');
   } else {
-    contents = command('pasteSelection','copy',t("Dán vào trang"),'⌘ V') + divider + command('addSpeech','bubble',t("Thêm lời thoại tại đây")) +
+    contents = command('pasteSelection','copy',t("Dán vào trang"),'⌘ V') + divider + addText + command('addSpeech','bubble',t("Thêm lời thoại tại đây")) +
       (frameIndex >= 0 ? command('splitVertical','layouts',t("Chia khung dọc")) + command('splitHorizontal','layouts',t("Chia khung ngang")) + command('customSplit','layouts',t("Chia theo tỉ lệ…")) + command('frameManager','layouts',t("Gộp / sắp xếp khung…")) + divider + command('background','image',t("Đặt ảnh nền cho khung")) : command('addImage','image',t("Nhập ảnh"))) +
       divider + command('editLayout','layouts',t("Chỉnh bố cục")) + command('pageSettings','sliders',t("Thiết lập trang")) +
       divider + command('undo','undo',t("Hoàn tác"),'⌘ Z',!past.length) + command('redo','redo',t("Làm lại"),'⇧ ⌘ Z',!future.length);
   }
-  contextMenu.innerHTML = `<div class="menu-heading">${item ? item.type === 'bubble' ? t("Lời thoại") : t("Ảnh") : frameIndex >= 0 ? t("Khung {0}", frameIndex + 1) : t("Trang truyện")}</div>` + contents;
+  contextMenu.innerHTML = `<div class="menu-heading">${item ? item.type === 'bubble' ? textLayerLabel(item) : t("Ảnh") : frameIndex >= 0 ? t("Khung {0}", frameIndex + 1) : t("Trang truyện")}</div>` + contents;
   contextMenu.hidden = false;
   contextMenu.style.left = Math.max(8, Math.min(clientX, window.innerWidth - contextMenu.offsetWidth - 8)) + 'px';
   contextMenu.style.top = Math.max(8, Math.min(clientY, window.innerHeight - contextMenu.offsetHeight - 8)) + 'px';
@@ -2477,21 +3043,31 @@ pro=installStudio({
  panel:setPanel,view:chooseView,focus:focusPage,zoom:zoomTo,
  hit:(x,y)=>findItem(x,y,panelAt(x,y)),handle:(x,y)=>onHandle(selected(),x,y)||onRotationHandle(selected(),x,y),panning:()=>space||tool==='hand',
  assets:renderAssets,toast,api,endpoint:projectApi,flush:flushSave,assetUrl,split:splitFrame,
+ addChapterPage: chapter => addPage(false, chapter),
  drawPage: (target, model) => {
    const size = pageSize(model);
    const scale = Math.min(135 / size.width, 180 / size.height);
    target.width = Math.round(size.width * scale);
    target.height = Math.round(size.height * scale);
-   drawPage(target.getContext('2d'), model, getImage);
+   drawPage(target.getContext('2d'), model, getImage, { repeatedText: project.meta?.repeatedText });
  }
 });
-stage.addEventListener('scroll',()=>pro.paint());
+$('show-chapters').addEventListener('click', () => {
+  closePageMenu();
+  pro.command('pages');
+});
+stage.addEventListener('scroll', () => {
+  pro.paint();
+  scheduleViewSave();
+});
 new ResizeObserver(()=>pro.paint()).observe(stage);
 $('favorites-only').addEventListener('change',renderAssets);
 
 $('import-package').onclick=()=>$('package-file').click();
 $('package-file').addEventListener('change',async event=>{
- const file=event.target.files[0];event.target.value='';if(!file)return;
+ const file=event.target.files[0];event.target.value='';
+ if (!file || viewingTrash) return;
+ const folderId = currentFolder;
  try{
  if(file.size>200*1024*1024)throw Error(t("Gói dự án tối đa 200 MB."));
  const data=JSON.parse(await file.text());
@@ -2499,10 +3075,10 @@ $('package-file').addEventListener('change',async event=>{
  const checked=[];
  for(const a of data.project.assets){const f=data.files.find(f=>f.key===a.key);if(!f||!/^data:image\/(png|jpeg|webp|gif|svg\+xml);base64,/.test(f.data)||!/^[-a-zA-Z0-9]+\.(png|jpg|jpeg|webp|gif|svg)$/.test(a.key))throw Error(t("Ảnh trong gói không hợp lệ."));const blob=await (await fetch(f.data)).blob();if(blob.size>24*1024*1024||!(await checkImage(blob)))throw Error(t("Ảnh hỏng hoặc quá lớn."));checked.push({key:a.key,blob});}
  for(const p of data.project.pages){if(typeof p.id!=='string'||!/^[a-zA-Z0-9-]+$/.test(p.id)||!Array.isArray(p.items)||!layouts[p.layout])throw Error(t("Trang trong gói không hợp lệ."));}
- toast(t("Đang nhập gói thành dự án mới…"));const next=await api('/api/projects',{method:'POST',json:{title:(data.project.title||t("Truyện"))+t(" · bản nhập"),folderId:currentFolder,layout:'single'}});
+ toast(t("Đang nhập gói thành truyện mới…"));const next=await api('/api/projects',{method:'POST',json:{title:(data.project.title||t("Truyện"))+t(" · bản nhập"),folderId,layout:'single'}});
  for(const a of checked)await api(`/api/projects/${next.id}/assets/${a.key}`,{method:'PUT',body:a.blob});
  next.pages=data.project.pages;next.assets=data.project.assets;next.meta=data.project.meta||{};
- const saved=await api(`/api/projects/${next.id}`,{method:'PUT',json:next});next.updatedAt=saved.updatedAt;openProject(next);toast(t("Đã nhập dự án và ảnh nguồn."));
+ const saved=await api(`/api/projects/${next.id}`,{method:'PUT',json:next});next.updatedAt=saved.updatedAt;openProject(next);toast(t("Đã nhập truyện và ảnh nguồn."));
  }catch(error){toast(error.message);}
 });
 
@@ -2519,36 +3095,87 @@ function closeProjectMenu(focus = false) {
   projectMenu.hidden = true;
   if (focus && projectMenuOrigin?.isConnected) projectMenuOrigin.focus();
 }
+function showDashboardMenu(actions, label, x, y, origin) {
+  projectMenuOrigin = origin;
+  projectMenu.setAttribute('aria-label', label);
+  projectMenu.innerHTML = actions.map(([action, label]) => `<button type="button" role="menuitem" data-project-action="${action}" class="${['trash', 'delete'].includes(action) ? 'danger' : ''}">${label}</button>`).join('');
+  projectMenu.hidden = false;
+  projectMenu.style.left = `${Math.max(8, Math.min(x, innerWidth - projectMenu.offsetWidth - 8))}px`;
+  projectMenu.style.top = `${Math.max(8, Math.min(y, innerHeight - projectMenu.offsetHeight - 8))}px`;
+  projectMenu.querySelector('button').focus();
+}
 function showProjectMenu(id, x, y, origin) {
   const entry = libraryProjects.find(entry => entry.id === id);
   if (!entry) return;
-  projectMenuOrigin = origin;
   projectMenu.dataset.project = id;
-  const actions = entry.trashed ? [['restore',t("Khôi phục dự án")]] : [['open',t("Mở dự án")],['rename',t("Đổi tên…")],['move',t("Chuyển thư mục…")],...(canOpenFolder ? [['finder',t("Mở thư mục")]] : []),['trash',t("Xóa dự án…")]];
-  projectMenu.innerHTML = actions.map(([action,label]) => `<button type="button" role="menuitem" data-project-action="${action}" class="${action==='trash'?'danger':''}">${label}</button>`).join('');
-  projectMenu.hidden = false;
-  projectMenu.style.left = `${Math.max(8,Math.min(x,innerWidth-projectMenu.offsetWidth-8))}px`;
-  projectMenu.style.top = `${Math.max(8,Math.min(y,innerHeight-projectMenu.offsetHeight-8))}px`;
-  projectMenu.querySelector('button').focus();
+  delete projectMenu.dataset.folder;
+  const actions = entry.trashed ? [['restore',t("Khôi phục truyện")]] : [['open',t("Mở truyện")],['settings',t("Thiết lập truyện…")],['rename',t("Đổi tên…")],['move',t("Chuyển thư mục…")],...(canOpenFolder ? [['finder',t("Mở thư mục")]] : []),['trash',t("Xóa truyện…")]];
+  showDashboardMenu(actions, t("Thao tác truyện"), x, y, origin);
+}
+function showFolderMenu(button, x, y) {
+  projectMenu.dataset.folder = button.dataset.folder;
+  const actions = [['rename', t("Đổi tên…")]];
+  if (canOpenFolder) actions.push(['finder', t("Mở thư mục")]);
+  actions.push(['delete', t("Xóa thư mục…")]);
+  showDashboardMenu(actions, t("Thao tác thư mục"), x, y, button);
+}
+async function runFolderAction(id, action) {
+  if (switching) return;
+  const folder = folders.find(folder => folder.id === id);
+  if (!folder) return;
+  if (action === 'rename') return showFolder(id);
+  if (action === 'finder') {
+    try { await api(`/api/folders/${id}/finder`, { method: 'POST' }); }
+    catch (error) { toast(error.message); }
+    return;
+  }
+  const form = $('delete-folder-form');
+  form.dataset.folder = id;
+  const hasContents = libraryProjects.some(entry => entry.folderId === id);
+  $('delete-folder-description').textContent = hasContents
+    ? t("Chỉ xóa được thư mục trống. Hãy chuyển truyện ra trước.")
+    : t("Xóa vĩnh viễn thư mục trống “{0}”?", folder.name);
+  form.querySelector('[type="submit"]').hidden = hasContents;
+  formMessage(form, '');
+  $('delete-folder-dialog').showModal();
 }
 function showProjectManagement(id, action) {
   managedProject = libraryProjects.find(entry => entry.id === id);
   if (!managedProject) return;
   manageAction = action;
-  $('manage-project-heading').textContent = {rename:t("Đổi tên truyện"),move:t("Chuyển thư mục"),trash:t("Xóa dự án?"),restore:t("Khôi phục dự án")}[action];
-  $('manage-project-description').textContent = action==='trash' ? t("“{0}” sẽ vào Thùng rác. Bạn có thể khôi phục; ảnh nguồn và trang truyện vẫn được giữ.", managedProject.title) : t("Dự án: {0}", managedProject.title);
+  $('manage-project-heading').textContent = {rename:t("Đổi tên truyện"),move:t("Chuyển thư mục"),trash:t("Xóa truyện?"),restore:t("Khôi phục truyện")}[action];
+  $('manage-project-description').textContent = action==='trash' ? t("“{0}” sẽ vào Thùng rác. Bạn có thể khôi phục; ảnh nguồn và trang truyện vẫn được giữ.", managedProject.title) : t("Truyện: {0}", managedProject.title);
   $('manage-name-label').hidden = action!=='rename';
   $('manage-folder-label').hidden = action!=='move';
   $('manage-project-name').value = managedProject.title;
   $('manage-project-name').required = action==='rename';
-  $('manage-project-folder').innerHTML = `<option value="">${t("Thư mục gốc")}</option>`+folders.map(folder=>`<option value="${folder.id}">${escapeHtml(folder.name)}</option>`).join('');
+  $('manage-project-folder').innerHTML = `<option value="">${t("Không có thư mục")}</option>` + folderOptions();
   $('manage-project-folder').value = managedProject.folderId || '';
   $('manage-project-submit').textContent = {rename:t("Lưu tên"),move:t("Chuyển thư mục"),trash:t("Chuyển vào Thùng rác"),restore:t("Khôi phục")}[action];
   formMessage($('manage-project-form'),'');
   $('manage-project-dialog').showModal();
   if(action==='rename')$('manage-project-name').focus();
 }
-$('trash-projects').addEventListener('click',()=>{viewingTrash=true;currentFolder=null;renderHome();});
+$('trash-projects').addEventListener('click', () => {
+  viewingTrash = true;
+  currentFolder = null;
+  renderHome();
+  rememberHomeView();
+});
+$('folder-list').addEventListener('contextmenu', event => {
+  const button = event.target.closest('[data-folder]');
+  if (!button) return;
+  event.preventDefault();
+  showFolderMenu(button, event.clientX, event.clientY);
+});
+$('folder-list').addEventListener('keydown', event => {
+  if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return;
+  const button = event.target.closest('[data-folder]');
+  if (!button) return;
+  event.preventDefault();
+  const box = button.getBoundingClientRect();
+  showFolderMenu(button, box.left + 16, box.bottom);
+});
 $('home-projects').addEventListener('contextmenu',event=>{
   const card=event.target.closest('.project-card');if(!card)return;
   event.preventDefault();showProjectMenu(card.querySelector('[data-project]').dataset.project,event.clientX,event.clientY,card.querySelector('[data-project]'));
@@ -2564,8 +3191,21 @@ $('home-projects').addEventListener('keydown',event=>{
 });
 projectMenu.addEventListener('click',async event=>{
   const action=event.target.closest('[data-project-action]')?.dataset.projectAction;
+  if (action && projectMenu.dataset.folder) {
+    const id = projectMenu.dataset.folder;
+    closeProjectMenu(true);
+    return void runFolderAction(id, action);
+  }
   if(!action)return;const id=projectMenu.dataset.project;closeProjectMenu();
   if(action==='open')return void openFromHome(id);
+  if (action === 'settings') {
+    if (switching) return;
+    switching = true;
+    try { showProjectSettings(await api(`/api/projects/${id}`), true); }
+    catch (error) { toast(error.message); }
+    finally { switching = false; }
+    return;
+  }
   if(action==='finder'){try{await api(`/api/projects/${id}/finder`,{method:'POST'});}catch(error){toast(error.message);}return;}
   showProjectManagement(id,action);
 });
@@ -2583,7 +3223,7 @@ $('manage-project-form').addEventListener('submit',event=>{
     await flushSave();
     await api(`/api/projects/${managedProject.id}/manage`,{method:'POST',json:{action:manageAction,updatedAt:managedProject.updatedAt,title:$('manage-project-name').value.trim().normalize('NFC'),folderId:$('manage-project-folder').value||null}});
     if(project?.id===managedProject.id){project=null;images.clear();}
-    await loadHome();toast(manageAction==='trash'?t("Đã chuyển vào Thùng rác. Có thể khôi phục từ thanh bên."):t("Đã cập nhật dự án."));
+    await loadHome();toast(manageAction==='trash'?t("Đã chuyển vào Thùng rác. Có thể khôi phục từ thanh bên."):t("Đã cập nhật truyện."));
   });
 });
 
