@@ -1,5 +1,5 @@
 import { t } from './i18n.js';
-import { geometry, panelPath, sketchPanelStrokes, clamp, frameBorder } from './geometry.js';
+import { geometry, panelPath, sketchPanelStrokes, clamp, frameBorder, resizeCorners } from './geometry.js';
 
 export const fonts = {
   handcaps: {get name() { return t("Patrick Hand SC · Comic chữ hoa"); },css:'"Patrick Hand SC", "Be Vietnam Pro", sans-serif'},
@@ -94,6 +94,76 @@ function thoughtPath(ctx, x, y, w, h) {
   ctx.closePath();
 }
 
+function bubbleOutline(ctx, style, x, y, w, h, radius) {
+  if (style === 'oval' || style === 'whisper') ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+  else if (style === 'thought') thoughtPath(ctx, x, y, w, h);
+  else if (style === 'shout') burstPath(ctx, x, y, w, h);
+  else ctx.roundRect(x, y, w, h, radius);
+}
+
+function sketchBubbleBorder(ctx, style, x, y, w, h, radius, width) {
+  const points = [];
+  const add = (x, y) => points.push([x, y]);
+  const arc = (cx, cy, rx, ry, from, to, steps) => {
+    for (let i = 0; i <= steps; i++) {
+      const angle = from + (to - from) * i / steps;
+      add(cx + Math.cos(angle) * rx, cy + Math.sin(angle) * ry);
+    }
+  };
+  bubbleOutline({
+    moveTo: add,
+    lineTo: add,
+    closePath() {},
+    ellipse: (cx, cy, rx, ry) => arc(cx, cy, rx, ry, 0, 2 * Math.PI, 48),
+    roundRect(left, top, w, h, r) {
+      const turn = Math.PI / 2;
+      const centers = [[left + w - r, top + r], [left + w - r, top + h - r],
+        [left + r, top + h - r], [left + r, top + r]];
+      centers.forEach(([cx, cy], i) => arc(cx, cy, r, r, (i - 1) * turn, i * turn, 6));
+    },
+    bezierCurveTo(ax, ay, bx, by, endX, endY) {
+      const [startX, startY] = points.at(-1);
+      for (let i = 1; i <= 8; i++) {
+        const t = i / 8;
+        const u = 1 - t;
+        add(u ** 3 * startX + 3 * u * u * t * ax + 3 * u * t * t * bx + t ** 3 * endX,
+          u ** 3 * startY + 3 * u * u * t * ay + 3 * u * t * t * by + t ** 3 * endY);
+      }
+    }
+  }, style, x, y, w, h, radius);
+  points.push(points[0]);
+  const edges = points.slice(1).map(([endX, endY], i) => {
+    const [startX, startY] = points[i];
+    return { startX, startY, dx: endX - startX, dy: endY - startY, length: Math.hypot(endX - startX, endY - startY) };
+  });
+  const perimeter = edges.reduce((sum, edge) => sum + edge.length, 0);
+  const gap = Math.min(perimeter * .04, Math.max(6, width * 1.7));
+  const wobble = Math.min(w, h, 75) * .035;
+  let distance = 0;
+  let drawing = false;
+  ctx.beginPath();
+  for (const { startX, startY, dx, dy, length } of edges) {
+    if (length < .001) continue;
+    const steps = Math.ceil(length / Math.min(3, gap / 2));
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const d = distance + length * t;
+      if (d < gap || d > perimeter - gap / 2 || Math.abs(d - perimeter * .57) < gap * .6) {
+        drawing = false;
+        continue;
+      }
+      const drift = wobble * (.72 * Math.sin(d / 11) + .5 * Math.sin(d / 23 + 1));
+      const px = startX + dx * t - dy / length * drift;
+      const py = startY + dy * t + dx / length * drift;
+      if (drawing) ctx.lineTo(px, py);
+      else ctx.moveTo(px, py);
+      drawing = true;
+    }
+    distance += length;
+  }
+  ctx.stroke();
+}
+
 // Text layout depends on lettering and box dimensions, not page position.
 const textLayouts = new WeakMap();
 
@@ -158,20 +228,22 @@ export function drawBubble(ctx, item) {
     ctx.fill();
   }
   if (!plainText && style !== 'sfx') {
+    const radius = item.radius !== undefined ? Math.min(item.radius, w / 2, body / 2)
+      : style === 'tag' ? Math.min(12, body / 2, w / 2)
+        : style.startsWith('tag') ? body / 2
+          : ['modern','soft','note'].includes(style) ? Math.min(18, body * .16)
+            : style === 'caption' ? Math.min(6, body / 3) : Math.min(w, body) * .22;
+    const border = item.dialogueBorder ?? (style === 'whisper' ? 'dashed' : 'solid');
     ctx.beginPath();
-    if (style === 'oval' || style === 'whisper') {
-      ctx.ellipse(x + w / 2, y + body / 2, w / 2, body / 2, 0, 0, Math.PI * 2);
-    } else if (style === 'thought') {
-      thoughtPath(ctx, x, y, w, body);
-    } else if (style === 'shout') {
-      burstPath(ctx, x, y, w, body);
-    } else {
-      ctx.roundRect(x, y, w, body, item.radius !== undefined ? Math.min(item.radius,w/2,body/2) : style === 'tag' ? Math.min(item.radius ?? 12,body/2,w/2) : style.startsWith('tag') ? body/2 : ['modern','soft','note'].includes(style) ? Math.min(18,body*.16) : style === 'caption' ? Math.min(6, body / 3) : Math.min(w, body) * .22);
-    }
+    bubbleOutline(ctx, style, x, y, w, body, radius);
     ctx.fill();
-    if (style === 'whisper') ctx.setLineDash([Math.max(3, stroke * 2), Math.max(4, stroke * 2)]);
-    if (stroke) ctx.stroke();
-    ctx.setLineDash([]);
+    if (stroke && border === 'hand-drawn') {
+      sketchBubbleBorder(ctx, style, x, y, w, body, radius, stroke);
+    } else {
+      if (border === 'dashed') ctx.setLineDash([Math.max(3, stroke * 2), Math.max(4, stroke * 2)]);
+      if (stroke) ctx.stroke();
+      ctx.setLineDash([]);
+    }
   }
   if (hasTail) {
     const direction = item.tail === 'left' ? -1 : item.tail === 'center' ? 0 : 1;
@@ -232,7 +304,7 @@ export function drawBubble(ctx, item) {
   return {overflow,size};
 }
 
-function drawGuides(ctx, guides, zoom, key, theme) {
+function drawGuides(ctx, guides, zoom, key, theme, allowSlant = true) {
   for (const guide of guides) {
     const active = guide.key === key;
     ctx.strokeStyle = active ? theme.galaxy : theme.purple;
@@ -243,10 +315,13 @@ function drawGuides(ctx, guides, zoom, key, theme) {
     ctx.lineTo(...guide.endPoint);
     ctx.stroke();
     ctx.setLineDash([]);
-    for (const [index, [x, y]] of [guide.startPoint, guide.midpoint, guide.endPoint].entries()) {
-      ctx.fillStyle = active || index === 1 ? theme.aqua : '#fff';
+    const slant = allowSlant && !guide.top;
+    const handles = slant ? [guide.startPoint, guide.midpoint, guide.endPoint] : [guide.midpoint];
+    for (const [index, [x, y]] of handles.entries()) {
+      const center = !slant || index === 1;
+      ctx.fillStyle = active || center ? theme.aqua : '#fff';
       ctx.beginPath();
-      ctx.roundRect(x - 5 / zoom, y - 5 / zoom, 10 / zoom, 10 / zoom, index === 1 ? 2 / zoom : 5 / zoom);
+      ctx.roundRect(x - 5 / zoom, y - 5 / zoom, 10 / zoom, 10 / zoom, center ? 2 / zoom : 5 / zoom);
       ctx.fill();
       ctx.stroke();
     }
@@ -275,7 +350,7 @@ function drawItem(ctx, item, getImage) {
 }
 
 export function drawPage(ctx, page, getImage, preview = {}) {
-  const { panels, guides, size } = geometry(page);
+  const { panels, guides, topGuide, size } = geometry(page);
   const { width: WIDTH, height: HEIGHT } = size;
   const itemLists = Array.from(panels, () => []);
   for (const item of page.items) if (!item.free && !item.hidden) itemLists[item.panel]?.push(item);
@@ -339,8 +414,9 @@ export function drawPage(ctx, page, getImage, preview = {}) {
   });
   for (const item of page.items.filter(item => item.free)) drawItem(ctx, item, getImage);
   const repeat = preview.repeatedText;
-  if (repeat) drawRepeatedText(ctx, repeat, { w: WIDTH, h: HEIGHT });
-  if (preview.editLayout) drawGuides(ctx, guides, zoom, preview.divider, theme);
+  if (repeat && !page.hideRepeatedText) drawRepeatedText(ctx, repeat, { w: WIDTH, h: HEIGHT });
+  if (preview.editLayout) drawGuides(ctx, [topGuide, ...guides], zoom, preview.divider, theme);
+  else if (preview.panelEdges?.length) drawGuides(ctx, preview.panelEdges, zoom, preview.divider, theme, false);
   const selected = preview.item && page.items.find(item => item.id === preview.item);
   if (selected && !selected.hidden) {
     const { x, y, w, h } = selected;
@@ -361,8 +437,12 @@ export function drawPage(ctx, page, getImage, preview = {}) {
       ctx.arc(x+w/2,y-28/zoom,6/zoom,0,Math.PI*2);
       ctx.fillStyle = '#ffffff'; ctx.fill(); ctx.stroke();
       ctx.fillStyle = theme.aqua;
-      ctx.fillRect(x + w - handle / 2, y + h - handle / 2, handle, handle);
-      ctx.strokeRect(x + w - handle / 2, y + h - handle / 2, handle, handle);
+      for (const [sideX, sideY] of resizeCorners) {
+        const left = x + (sideX > 0 ? w : 0) - handle / 2;
+        const top = y + (sideY > 0 ? h : 0) - handle / 2;
+        ctx.fillRect(left, top, handle, handle);
+        ctx.strokeRect(left, top, handle, handle);
+      }
     }
     ctx.restore();
   }

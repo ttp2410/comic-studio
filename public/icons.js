@@ -1,4 +1,5 @@
 const strokes = {
+  edit: '<path d="m14 6 4 4M4 20l4-.8L20 7l-4-4L4 15z"/>',
   sidebarRight: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16M16.5 8h2M16.5 12h2"/>',
   alignleft: '<path d="M4 3v18M8 7h12M8 12h8M8 17h12"/>',
   aligncenter: '<path d="M12 3v18M4 7h16M7 12h10M4 17h16"/>',

@@ -52,7 +52,8 @@ try {
     [IO.File]::WriteAllBytes($png, [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l3sAAAAASUVORK5CYII='))
     Invoke-RestMethod "$export/1" -Headers $headers -ContentType 'image/png' -Method Put -InFile $png | Out-Null
     $result = Invoke-RestMethod $export -Headers $headers -Method Post
-    if (-not (Test-Path -LiteralPath (Join-Path $result.folder 'trang-001.png'))) { throw 'PNG export was not written.' }
+    $pageFile = $result.files | Where-Object { $_ -like '*-trang-001.png' } | Select-Object -First 1
+    if (-not $pageFile -or -not (Test-Path -LiteralPath (Join-Path $result.folder $pageFile))) { throw 'PNG export was not written.' }
     Write-Host "Windows ZIP passed launch, save, and export checks: $zip"
 }
 finally {

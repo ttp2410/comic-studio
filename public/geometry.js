@@ -12,6 +12,32 @@ export const pageSize = page => Object.hasOwn(pageSizes, page?.size) ? pageSizes
 export const DEFAULT_SPACING = 24;
 export const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
+export const resizeCorners = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
+
+export function resizeFromCorner(item, [sideX, sideY], dx, dy) {
+  const angle = (item.rotation || 0) * Math.PI / 180;
+  const cos = Math.cos(angle), sin = Math.sin(angle);
+  const deltaW = sideX * (dx * cos + dy * sin);
+  const deltaH = sideY * (dy * cos - dx * sin);
+  let w, h;
+  if (item.type === 'image') {
+    const scale = clamp(1 + (deltaW * item.w + deltaH * item.h) / (item.w ** 2 + item.h ** 2),
+      Math.min(1, Math.max(24 / item.w, 24 / item.h)), Math.max(1, Math.min(1800 / item.w, 2400 / item.h)));
+    w = item.w * scale;
+    h = item.h * scale;
+  } else {
+    w = clamp(item.w + deltaW, Math.min(item.w, 50), Math.max(item.w, 1800));
+    h = clamp(item.h + deltaH, Math.min(item.h, 42), Math.max(item.h, 2400));
+  }
+  // Move the center along the rotated axes to pin the opposite corner.
+  const dw = w - item.w, dh = h - item.h;
+  return {
+    w, h,
+    x: item.x + (sideX * dw * cos - sideY * dh * sin - dw) / 2,
+    y: item.y + (sideX * dw * sin + sideY * dh * cos - dh) / 2
+  };
+}
+
 export const layouts = {
   classic: { get name() { return t("Toàn cảnh + cặp"); }, cells: [[0, 0, 1, .48], [0, .48, .5, 1], [.5, .48, 1, 1]] },
   splash: { get name() { return t("Một khung"); }, cells: [[0, 0, 1, 1]] },
@@ -35,6 +61,7 @@ export function frameBorder(page, index) {
 }
 
 export const spacingOf = page => clamp(page.spacing ?? DEFAULT_SPACING, 0, 80);
+export const topSpaceOf = page => clamp(page.topSpace ?? 0, 0, pageSize(page).height);
 const between = (a, b, t) => a + (b - a) * t;
 const outer = value => value === 0 || value === 1;
 const dividerKey = (axis, value) => `${axis}:${value}`;
@@ -81,7 +108,8 @@ function edge(axis, value, definition, page, spacing) {
   const start = spec?.start ?? 0;
   const end = spec?.end ?? 1;
   const slope = (to - from) * extent / ((end - start) * cross);
-  const intercept = spacing + from * extent - slope * (spacing + start * cross);
+  const extraTop = axis === 'y' && value === 0 ? topSpaceOf(page) : 0;
+  const intercept = spacing + extraTop + from * extent - slope * (spacing + start * cross);
   const norm = Math.hypot(1, slope);
   return {
     a: (axis === 'x' ? 1 : -slope) / norm,
@@ -128,9 +156,11 @@ const cache = new WeakMap();
 export function geometry(page) {
   const layout = definitionOf(page);
   const spacing = spacingOf(page);
+  const topSpace = topSpaceOf(page);
   const previous = cache.get(page);
   const size = pageSize(page);
-  if (previous?.size === size && previous?.layout === layout && previous.spacing === spacing && previous.offsets === page.dividers) return previous;
+  if (previous?.size === size && previous?.layout === layout && previous.spacing === spacing
+    && previous.topSpace === topSpace && previous.offsets === page.dividers) return previous;
   const get = (axis, value) => edge(axis, value, layout, page, spacing);
   const inset = line => line.internal ? spacing / 2 : 0;
   const panels = layout.cells.map(([l, t, r, b]) => {
@@ -148,9 +178,28 @@ export function geometry(page) {
     const end = intersect(divider, get(opposite, spec.end));
     return { ...spec, startPoint: start, endPoint: end, midpoint: start.map((v, i) => (v + end[i]) / 2) };
   });
-  const result = { panels, guides, layout, spacing, size, offsets: page.dividers };
+  const y = spacing + topSpace;
+  const topGuide = { key: 'page-top', axis: 'y', top: true, startPoint: [spacing, y],
+    endPoint: [size.width - spacing, y], midpoint: [size.width / 2, y] };
+  const result = { panels, guides, layout, spacing, topSpace, topGuide, size, offsets: page.dividers };
   cache.set(page, result);
   return result;
+}
+
+export function panelResizeEdges(page, index) {
+  const { layout, panels, guides, topGuide } = geometry(page);
+  const cell = layout.cells[index];
+  if (!cell) return [];
+  const [left, top, right, bottom] = cell;
+  const edges = [['y', top], ['x', right], ['y', bottom], ['x', left]];
+  return edges.flatMap(([axis, value], edge) => {
+    const guide = axis === 'y' && value === 0 ? topGuide : guides.find(entry => entry.key === dividerKey(axis, value));
+    if (!guide) return [];
+    const startPoint = panels[index].points[edge];
+    const endPoint = panels[index].points[(edge + 1) % 4];
+    const midpoint = startPoint.map((value, i) => (value + endPoint[i]) / 2);
+    return [{ ...guide, startPoint, endPoint, midpoint }];
+  });
 }
 
 function valid({ panels, size }) {
@@ -168,6 +217,9 @@ export function resizePage(page, sizeKey) {
   const from = geometry(page);
   if (from.size === pageSizes[sizeKey]) return page;
   const result = { ...page, size: sizeKey };
+  if (from.topSpace) {
+    result.topSpace = adjustedTopSpace({ ...result, topSpace: 0 }, from.topSpace * pageSizes[sizeKey].height / from.size.height);
+  }
   let to = geometry(result);
   if (!valid(to)) {
     result.spacing = adjustedSpacing(result, 0);
@@ -189,6 +241,20 @@ export function resizePage(page, sizeKey) {
     };
   });
   return result;
+}
+
+export function adjustedTopSpace(page, requested, baseline = topSpaceOf(page)) {
+  const target = Math.round(clamp(requested, 0, pageSize(page).height));
+  const candidate = value => valid(geometry({ ...page, topSpace: value }));
+  if (candidate(target)) return target;
+  let low = 0;
+  let high = 1;
+  for (let i = 0; i < 12; i++) {
+    const t = (low + high) / 2;
+    if (candidate(Math.round(between(baseline, target, t)))) low = t;
+    else high = t;
+  }
+  return Math.round(between(baseline, target, low));
 }
 
 export function adjustedDivider(page, spec, baseline, requested) {

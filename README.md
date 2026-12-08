@@ -79,11 +79,9 @@ Everything is stored locally, so you can close the editor and pick up where you 
 | Directory  | Description                                          |
 | ---------- | ---------------------------------------------------- |
 | `data/`    | Editable projects, source artwork, and local history |
-| `exports/` | Rendered comics, organized by export                 |
+| `data/…/<comic>/exports/` | Rendered pages and documents saved directly in each comic's export folder with timestamped filenames |
 
-Both directories are excluded from Git.
-
-Back up the `data/` directory to preserve your editable projects.
+The `data/` directory is excluded from Git. Back it up to preserve both editable projects and their exports.
 
 ## Configuration
 

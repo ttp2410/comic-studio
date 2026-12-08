@@ -1,8 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {selectedPageIndexes,zipStore,rasterPdf} from '../public/exports.js';
-import {splitCells,geometry,pageSize,resizePage} from '../public/geometry.js';
+import {adjustedTopSpace,splitCells,geometry,pageSize,resizePage,resizeCorners,resizeFromCorner} from '../public/geometry.js';
 import {currentLanguage, relativeTime, setLanguage, t} from '../public/i18n.js';
+
+test('extra top space shortens the top row without moving the internal dividers', () => {
+  const page = { layout: 'classic', spacing: 24, items: [] };
+  const before = geometry(page);
+  page.topSpace = adjustedTopSpace(page, 100);
+  const after = geometry(page);
+  assert.equal(after.panels[0].y, before.panels[0].y + 100);
+  assert.equal(after.panels[0].h, before.panels[0].h - 100);
+  assert.deepEqual(after.panels.slice(1), before.panels.slice(1));
+  assert.deepEqual(after.guides, before.guides);
+  page.topSpace = adjustedTopSpace(page, 1200);
+  assert.ok(geometry(page).panels[0].h >= 42);
+});
 
 test('switching locale updates editor labels without changing model identifiers', () => {
   const page = { size: 'story' };
@@ -58,6 +71,51 @@ test('PDF contains a page tree and byte-accurate xref offsets',async()=>{
 });
 
 import {drawBubble, drawPage, repeatedTextBounds} from '../public/drawing.js';
+test('all four resize handles pin the opposite corner even on rotated objects', () => {
+  const world = (item, xSide, ySide) => {
+    const angle = item.rotation * Math.PI / 180;
+    const x = xSide * item.w / 2, y = ySide * item.h / 2;
+    return [item.x + item.w / 2 + x * Math.cos(angle) - y * Math.sin(angle),
+      item.y + item.h / 2 + x * Math.sin(angle) + y * Math.cos(angle)];
+  };
+  for (const type of ['image', 'bubble']) {
+    const item = { type, rotation: 35, x: 125, y: 215, w: 180, h: 120 };
+    const angle = item.rotation * Math.PI / 180;
+    for (const [sideX, sideY] of resizeCorners) {
+      const dx = -sideX * 39, dy = -sideY * 25;
+      const resized = { ...item, ...resizeFromCorner(item, [sideX, sideY],
+        dx * Math.cos(angle) - dy * Math.sin(angle), dx * Math.sin(angle) + dy * Math.cos(angle)) };
+      assert.ok(resized.w < item.w && resized.h < item.h);
+      const fixed = world(item, -sideX, -sideY);
+      const actual = world(resized, -sideX, -sideY);
+      assert.ok(Math.hypot(fixed[0] - actual[0], fixed[1] - actual[1]) < 1e-9);
+      if (type === 'image') assert.ok(Math.abs(resized.w / resized.h - item.w / item.h) < 1e-9);
+      else assert.deepEqual([Math.round(resized.w), Math.round(resized.h)], [141, 95]);
+    }
+  }
+});
+
+test('hand-drawn dialogue and tags keep their fill and leave openings in the ink', () => {
+  for (const style of ['modern', 'oval', 'thought', 'shout', 'whisper', 'tag', 'tagName', 'tagPlace', 'tagTime', 'note']) {
+    const commands = [];
+    const ctx = new Proxy({ measureText: text => ({ width: text.length * 8 }) }, {
+      get: (target, key) => target[key] ?? ((...args) => commands.push([key, ...args]))
+    });
+    const item = { type: 'bubble', style, dialogueBorder: 'hand-drawn', tail: 'none',
+      text: 'Lời thoại', stroke: 4, x: 10, y: 20, w: 190, h: 100 };
+    drawBubble(ctx, item);
+    const fill = commands.findIndex(([key]) => key === 'fill');
+    const ink = commands.slice(fill + 1, commands.findIndex(([key]) => key === 'stroke'));
+    assert.ok(fill >= 0 && ink.some(([key]) => key === 'lineTo'), style);
+    assert.ok(ink.filter(([key]) => key === 'moveTo').length >= 2, style);
+    assert.ok(!ink.some(([key]) => key === 'closePath' || key === 'setLineDash'), style);
+    commands.length = 0;
+    drawBubble(ctx, item);
+    assert.deepEqual(commands.slice(commands.findIndex(([key]) => key === 'fill') + 1,
+      commands.findIndex(([key]) => key === 'stroke')), ink, style);
+  }
+});
+
 test('free text renders lettering without a bubble and uses the full text area', () => {
   const drawn = [];
   const ctx = {
@@ -109,7 +167,7 @@ test('a repeating label can reach the gutter without leaving the page', () => {
   assert.equal(repeatedTextBounds(ctx, style, page).y, 0);
 });
 
-test('legacy per-panel text renders only once per page', () => {
+test('shared text renders once per page and stays hidden on pages with a local copy', () => {
   const originalPath = globalThis.Path2D;
   globalThis.Path2D = class {
     moveTo() {}
@@ -123,10 +181,13 @@ test('legacy per-panel text renders only once per page', () => {
       measureText: () => ({ width: 70 }),
       fillText: text => labels.push(text),
     }, { get: (target, key) => key in target ? target[key] : () => {} });
-    drawPage(ctx, { layout: 'classic', items: [] }, () => null, {
-      repeatedText: { text: '@hihihi', scope: 'frame', allowOverflow: true },
-    });
+    const page = { layout: 'classic', items: [] };
+    const preview = { repeatedText: { text: '@hihihi', scope: 'frame', allowOverflow: true } };
+    drawPage(ctx, page, () => null, preview);
     assert.deepEqual(labels, ['@hihihi']);
+    labels.length = 0;
+    drawPage(ctx, { ...page, hideRepeatedText: true }, () => null, preview);
+    assert.deepEqual(labels, []);
   } finally {
     if (originalPath) globalThis.Path2D = originalPath;
     else delete globalThis.Path2D;
