@@ -179,7 +179,7 @@
     <div class="dialog-head"><h2 id="export-title">Xuất truyện</h2><button class="icon-button" type="button" data-close="export-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
     <form id="export-form">
       <div class="export-options"><label>Trang cần xuất<input id="export-pages" placeholder="Tất cả · hoặc 1,3-5"></label><label>Độ phân giải<select id="export-scale"><option value="1">1× · Kích thước trang</option><option value="2">2×</option><option value="3">3×</option></select></label><label>Định dạng<select id="export-format"><option value="png">PNG từng trang</option><option value="pdf">PDF + PNG</option><option value="cbz">CBZ + PNG</option></select></label></div>
-      <p id="export-info"></p><progress id="export-progress" hidden></progress>
+      <p id="export-info"></p><p id="export-video-hint" class="muted" hidden>Video sẽ xuất dưới dạng khung hình đầu tiên.</p><progress id="export-progress" hidden></progress>
       <section class="export-destination" id="export-destination" hidden>
         <strong id="export-destination-label">Lưu trong</strong>
         <code id="export-path"></code>
@@ -210,6 +210,7 @@
     <div class="menu-divider" role="separator"></div>
     <button id="delete-page" type="button" role="menuitem" class="danger"><span data-icon="trash"></span>Xóa trang</button>
   </div>
+  <input type="file" id="panel-video-file" accept=".mp4,.webm,video/mp4,video/webm" hidden>
   <input type="file" id="background-file" accept=".png,.jpg,.jpeg,.webp,.gif,.svg" hidden>
   <div id="project-menu" class="context-menu" role="menu" aria-label="Thao tác dự án" hidden></div>
   <dialog id="manage-project-dialog" class="dialog">

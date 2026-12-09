@@ -78,8 +78,8 @@ test('all four resize handles pin the opposite corner even on rotated objects', 
     return [item.x + item.w / 2 + x * Math.cos(angle) - y * Math.sin(angle),
       item.y + item.h / 2 + x * Math.sin(angle) + y * Math.cos(angle)];
   };
-  for (const type of ['image', 'bubble']) {
-    const item = { type, rotation: 35, x: 125, y: 215, w: 180, h: 120 };
+  for (const [type, lockAspect] of [['image', true], ['image', false], ['bubble', false]]) {
+    const item = { type, lockAspect, rotation: 35, x: 125, y: 215, w: 180, h: 120 };
     const angle = item.rotation * Math.PI / 180;
     for (const [sideX, sideY] of resizeCorners) {
       const dx = -sideX * 39, dy = -sideY * 25;
@@ -89,7 +89,7 @@ test('all four resize handles pin the opposite corner even on rotated objects', 
       const fixed = world(item, -sideX, -sideY);
       const actual = world(resized, -sideX, -sideY);
       assert.ok(Math.hypot(fixed[0] - actual[0], fixed[1] - actual[1]) < 1e-9);
-      if (type === 'image') assert.ok(Math.abs(resized.w / resized.h - item.w / item.h) < 1e-9);
+      if (type === 'image' && lockAspect) assert.ok(Math.abs(resized.w / resized.h - item.w / item.h) < 1e-9);
       else assert.deepEqual([Math.round(resized.w), Math.round(resized.h)], [141, 95]);
     }
   }

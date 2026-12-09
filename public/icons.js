@@ -1,4 +1,5 @@
 const strokes = {
+  video: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>',
   edit: '<path d="m14 6 4 4M4 20l4-.8L20 7l-4-4L4 15z"/>',
   sidebarRight: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16M16.5 8h2M16.5 12h2"/>',
   alignleft: '<path d="M4 3v18M8 7h12M8 12h8M8 17h12"/>',
@@ -37,7 +38,8 @@ const strokes = {
   keyboard: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10h1m3 0h1m3 0h2M8 14h8"/>',
   type: '<path d="M4 7V4h16v3m-8-3v16m-4 0h8"/>',
   rotate: '<path d="M5 10a7 7 0 1 1 2 7m-2-7V5m0 5h5"/>',
-  flip: '<path d="M12 4v16M4 17V7l5 10zm16 0V7l-5 10z"/>'
+  flip: '<path d="M12 4v16M4 17V7l5 10zm16 0V7l-5 10z"/>',
+  flipVertical: '<path d="M4 12h16M7 4h10L7 9zm0 16h10L7 15z"/>'
 };
 
 export function icon(name, size = 18) {

@@ -14,20 +14,21 @@ export const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 
 export const resizeCorners = [[-1, -1], [1, -1], [-1, 1], [1, 1]];
 
-export function resizeFromCorner(item, [sideX, sideY], dx, dy) {
+export function resizeFromCorner(item, [sideX, sideY], dx, dy, keepAspect = item.lockAspect !== false) {
   const angle = (item.rotation || 0) * Math.PI / 180;
   const cos = Math.cos(angle), sin = Math.sin(angle);
   const deltaW = sideX * (dx * cos + dy * sin);
   const deltaH = sideY * (dy * cos - dx * sin);
   let w, h;
-  if (item.type === 'image') {
+  const media = item.type === 'image';
+  if (media && keepAspect) {
     const scale = clamp(1 + (deltaW * item.w + deltaH * item.h) / (item.w ** 2 + item.h ** 2),
       Math.min(1, Math.max(24 / item.w, 24 / item.h)), Math.max(1, Math.min(1800 / item.w, 2400 / item.h)));
     w = item.w * scale;
     h = item.h * scale;
   } else {
-    w = clamp(item.w + deltaW, Math.min(item.w, 50), Math.max(item.w, 1800));
-    h = clamp(item.h + deltaH, Math.min(item.h, 42), Math.max(item.h, 2400));
+    w = clamp(item.w + deltaW, Math.min(item.w, media ? 24 : 50), Math.max(item.w, 1800));
+    h = clamp(item.h + deltaH, Math.min(item.h, media ? 24 : 42), Math.max(item.h, 2400));
   }
   // Move the center along the rotated axes to pin the opposite corner.
   const dw = w - item.w, dh = h - item.h;

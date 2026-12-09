@@ -340,9 +340,9 @@ function drawItem(ctx, item, getImage) {
   if (item.type === 'bubble') drawBubble(ctx, item);
   else {
     const image = getImage(item.asset);
-    if (image?.complete && image.naturalWidth) {
-      ctx.translate(item.x + (item.flip ? item.w : 0), item.y);
-      ctx.scale(item.flip ? -1 : 1, 1);
+    if (image && ((image.complete && image.naturalWidth) || (image.readyState >= 2 && image.videoWidth))) {
+      ctx.translate(item.x + (item.flip ? item.w : 0), item.y + (item.flipVertical ? item.h : 0));
+      ctx.scale(item.flip ? -1 : 1, item.flipVertical ? -1 : 1);
       ctx.drawImage(image, 0, 0, item.w, item.h);
     }
   }

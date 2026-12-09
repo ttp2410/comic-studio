@@ -15,14 +15,16 @@ use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
     extract::{ConnectInfo, Query, Request, State},
-    http::{Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{Local, Utc};
+use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::{
     fs,
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     net::TcpListener,
     sync::{Mutex, RwLock, Semaphore},
     task::JoinSet,
@@ -36,7 +38,8 @@ mod image_metadata;
 
 const JSON_LIMIT: usize = 8 * 1024 * 1024;
 const IMAGE_LIMIT: usize = 24 * 1024 * 1024;
-const APP_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'";
+const VIDEO_LIMIT: usize = 100 * 1024 * 1024;
+const APP_CSP: &str = "default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'";
 const ASSET_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -883,7 +886,9 @@ fn asset_key(key: &str) -> Result<(Uuid, &'static str)> {
         "webp" => "image/webp",
         "gif" => "image/gif",
         "svg" => "image/svg+xml",
-        _ => return Err(Failure::bad("Định dạng ảnh không hỗ trợ.")),
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        _ => return Err(Failure::bad("Định dạng tệp không hỗ trợ.")),
     };
     Ok((id, kind))
 }
@@ -907,6 +912,104 @@ async fn store_asset(file: &Path, body: Body) -> Result<()> {
         }
         result => Ok(result?),
     }
+}
+
+async fn store_video(file: &Path, body: Body) -> Result<()> {
+    let temp = file.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let result = async {
+        let mut output = fs::File::create_new(&temp).await?;
+        let mut stream = body.into_data_stream();
+        let mut size = 0;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| Failure::bad("Tải video bị gián đoạn."))?;
+            size += chunk.len();
+            if size > VIDEO_LIMIT {
+                return Err(Failure(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Video tối đa 100 MB.".into(),
+                ));
+            }
+            output.write_all(&chunk).await?;
+        }
+        if size == 0 {
+            return Err(Failure::bad("Video trống."));
+        }
+        output.flush().await?;
+        drop(output);
+        fs::hard_link(&temp, file).await?;
+        Ok(())
+    }
+    .await;
+    let _ = fs::remove_file(temp).await;
+    result
+}
+
+fn video_range(header: &HeaderValue, size: u64) -> Option<(u64, u64)> {
+    let (start, end) = header
+        .to_str()
+        .ok()?
+        .strip_prefix("bytes=")?
+        .split_once('-')?;
+    if size == 0 {
+        return None;
+    }
+    if start.is_empty() {
+        let suffix = end.parse::<u64>().ok()?;
+        return (suffix > 0).then(|| (size.saturating_sub(suffix), size - 1));
+    }
+    let start = start.parse::<u64>().ok()?;
+    let end = if end.is_empty() {
+        size - 1
+    } else {
+        end.parse::<u64>().ok()?.min(size - 1)
+    };
+    (start <= end).then_some((start, end))
+}
+
+async fn video_response(
+    path: &Path,
+    kind: &'static str,
+    range: Option<&HeaderValue>,
+) -> Result<Response> {
+    let mut file = fs::File::open(path).await?;
+    let size = file.metadata().await?.len();
+    let (status, start, length) = if let Some(range) = range {
+        let Some((start, end)) = video_range(range, size) else {
+            return Ok((
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [(header::CONTENT_RANGE, format!("bytes */{size}"))],
+            )
+                .into_response());
+        };
+        file.seek(SeekFrom::Start(start)).await?;
+        (StatusCode::PARTIAL_CONTENT, start, end - start + 1)
+    } else {
+        (StatusCode::OK, 0, size)
+    };
+    let stream = stream::try_unfold((file, length), |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return Ok::<_, io::Error>(None);
+        }
+        let mut bytes = vec![0; remaining.min(64 * 1024) as usize];
+        file.read_exact(&mut bytes).await?;
+        let remaining = remaining - bytes.len() as u64;
+        Ok(Some((Bytes::from(bytes), (file, remaining))))
+    });
+    let mut response = file_response(Body::from_stream(stream), kind, true);
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    if status == StatusCode::PARTIAL_CONTENT {
+        let end = start + length - 1;
+        headers.insert(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{end}/{size}")
+                .parse()
+                .map_err(Failure::internal)?,
+        );
+    }
+    Ok(response)
 }
 
 async fn character_images(library: &Path) -> Result<Vec<CharacterImage>> {
@@ -973,7 +1076,10 @@ async fn character_request(
             Ok(ok(encode(image)?))
         }
         (Method::PUT, [key]) => {
-            let (id, _) = asset_key(key)?;
+            let (id, kind) = asset_key(key)?;
+            if !kind.starts_with("image/") {
+                return Err(Failure::bad("Định dạng ảnh không hỗ trợ."));
+            }
             let Query(labels) = Query::<CharacterLabels>::try_from_uri(uri)
                 .map_err(|_| Failure::bad("Nhập tên nhân vật và trạng thái."))?;
             let character = title(Some(labels.character), "");
@@ -1095,6 +1201,7 @@ async fn project_request(
     id: Uuid,
     method: Method,
     rest: &[&str],
+    range: Option<&HeaderValue>,
     body: Body,
 ) -> Result<Response> {
     let _write_guard = if method != Method::GET {
@@ -1263,8 +1370,8 @@ async fn project_request(
             {
                 let image: CharacterImage =
                     serde_json::from_value(asset.clone()).map_err(Failure::internal)?;
-                asset_key(&image.key)?;
-                if images.iter().any(|entry| entry.id == image.id) {
+                let (_, kind) = asset_key(&image.key)?;
+                if !kind.starts_with("image/") || images.iter().any(|entry| entry.id == image.id) {
                     continue;
                 }
                 let assets = library.join("assets");
@@ -1316,6 +1423,13 @@ async fn project_request(
         (method @ (Method::GET | Method::PUT), ["assets", key]) => {
             let (_, kind) = asset_key(key)?;
             let file = path.join("assets").join(key);
+            if kind.starts_with("video/") {
+                if method == Method::GET {
+                    return video_response(&file, kind, range).await;
+                }
+                store_video(&file, body).await?;
+                return Ok(created(json!({"key":key})));
+            }
             if method == Method::GET {
                 return Ok(file_response(fs::read(file).await?, kind, true));
             }
@@ -1695,7 +1809,15 @@ async fn route(
         (Method::GET, ["api", "projects"]) => list_projects(&studio).await,
         (Method::POST, ["api", "projects"]) => create_project(&studio, body).await,
         (method, ["api", "projects", id, rest @ ..]) => {
-            project_request(&studio, uuid(id)?, method, rest, body).await
+            project_request(
+                &studio,
+                uuid(id)?,
+                method,
+                rest,
+                parts.headers.get(header::RANGE),
+                body,
+            )
+            .await
         }
         (method, ["api", "folders", id, "characters", rest @ ..]) => {
             character_request(&studio, uuid(id)?, method, rest, &parts.uri, body).await

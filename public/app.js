@@ -26,6 +26,7 @@ const layoutSwatches = ['preview-aqua', 'preview-cosmic', 'preview-mauve'].map(s
 const images = new Map();
 const maxPages = 200;
 const supported = new Map([['png', 'png'], ['jpg', 'jpeg'], ['jpeg', 'jpeg'], ['webp', 'webp'], ['gif', 'gif'], ['svg', 'svg']]);
+const pageMime = 'application/x-comic-page';
 const assetMime = 'application/x-comic-asset';
 const layoutMime = 'application/x-comic-layout';
 const bubbleMime = 'application/x-comic-bubble';
@@ -38,6 +39,8 @@ let backgroundTarget = null;
 let pageListKey = '';
 const visiblePages = new Set();
 let backgroundRequest = null;
+let videoRequest = null;
+let videoPlayback = 0;
 let project;
 let activePage;
 let selectedPanel = 0;
@@ -260,7 +263,62 @@ function assetUrl(asset, variant, endpoint = `${projectApi()}/assets`) {
   return variant && /\.(png|jpeg)$/.test(asset.key) ? `${path}/${variant}` : path;
 }
 
+const videoLimit = 100 * 1024 * 1024;
+const isVideoAsset = asset => /\.(mp4|webm)$/i.test(asset?.key || '');
+const mediaDimensions = media => ({
+  naturalWidth: media?.videoWidth || media?.naturalWidth || 0,
+  naturalHeight: media?.videoHeight || media?.naturalHeight || 0
+});
+
+function loadVideo(url, name) {
+  const image = document.createElement('video');
+  image.preload = 'auto';
+  image.muted = true;
+  image.playsInline = true;
+  image.loop = true;
+  const ready = new Promise((resolve, reject) => {
+    const finish = error => {
+      clearTimeout(timeout);
+      image.onloadeddata = image.onerror = null;
+      if (error) {
+        releaseMedia(image);
+        reject(error);
+      } else resolve(image);
+    };
+    const failed = () => finish(new Error(t("Không thể đọc video “{0}”.", name)));
+    const timeout = setTimeout(failed, 15000);
+    image.onloadeddata = () => image.videoWidth ? finish() : failed();
+    image.onerror = failed;
+    image.src = url;
+  });
+  return { image, ready };
+}
+
+function releaseMedia(image) {
+  if (image instanceof HTMLVideoElement) {
+    image.pause();
+    image.removeAttribute('src');
+    image.load();
+  } else {
+    image.onload = image.onerror = null;
+    image.src = '';
+  }
+}
+
+function pauseVideos(except) {
+  ++videoPlayback;
+  for (const { image } of images.values()) {
+    if (image instanceof HTMLVideoElement && image !== except) image.pause();
+  }
+}
+
+function clearMediaCache() {
+  for (const { image } of images.values()) releaseMedia(image);
+  images.clear();
+}
+
 function loadAssetImage(asset, variant, endpoint) {
+  if (isVideoAsset(asset)) return loadVideo(assetUrl(asset, undefined, endpoint), asset.state);
   const image = new Image();
   if (variant === 'preview') image.fetchPriority = 'high';
   if (variant === 'thumb') image.fetchPriority = 'low';
@@ -293,10 +351,9 @@ function trimImageCache() {
     .filter(entry => entry.id === activePage || visiblePages.has(entry.id))
     .flatMap(entry => entry.items.filter(item => item.type === 'image' && !item.hidden).map(item => item.asset)));
   for (const [id, entry] of images) {
-    if (!retained.has(id) && entry.image.complete) {
+    if (!retained.has(id) && (entry.image.complete || entry.image instanceof HTMLVideoElement)) {
       images.delete(id);
-      entry.image.onload = entry.image.onerror = null;
-      entry.image.src = '';
+      releaseMedia(entry.image);
     }
   }
 }
@@ -320,19 +377,36 @@ function draw() {
   if (canMoveAcrossPages(pointer)) scrollDuringPageDrag(pointer);
   pro?.applyPendingGesture();
   pro?.scrollDuringGesture();
-  if (page() && !$('editor').hidden) {
-    const preview = pageDropPreview;
-    const model = preview ? { ...page(), items: page().items.filter(item => !preview.ids.has(item.id)) } : page();
-    drawPage(ctx, model, getImage, {
-      guides: true, panel: selectedPanel, item: preview || pro?.selectedIds().length > 1 ? null : selection, zoom,
-      editLayout: tool === 'layout', divider: currentDivider, theme: canvasTheme,
-      panelEdges: tool === 'select' && !selection && selectedPanel !== null
-        ? panelResizeEdges(model, selectedPanel) : [],
-      repeatedText: project.meta?.repeatedText
-    });
-    scheduleViewSave();
-  }
+  paintActivePage();
+  if (page() && !$('editor').hidden) scheduleViewSave();
   pro?.paint();
+}
+
+function paintActivePage() {
+  if (!page() || $('editor').hidden) return;
+  const preview = pageDropPreview;
+  const model = preview ? { ...page(), items: page().items.filter(item => !preview.ids.has(item.id)) } : page();
+  drawPage(ctx, model, getImage, {
+    guides: true, panel: selectedPanel, item: preview || pro?.selectedIds().length > 1 ? null : selection, zoom,
+    editLayout: tool === 'layout', divider: currentDivider, theme: canvasTheme,
+    panelEdges: tool === 'select' && !selection && selectedPanel !== null
+      ? panelResizeEdges(model, selectedPanel) : [],
+    repeatedText: project.meta?.repeatedText
+  });
+}
+
+function paintVideoFrames(video, assetId, playback) {
+  const next = () => {
+    if (playback !== videoPlayback || video.paused) return;
+    if ($('editor').hidden || !page()?.items.some(item => item.asset === assetId && !item.hidden)) {
+      video.pause();
+      return;
+    }
+    if (!drawFrame) paintActivePage();
+    if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(next);
+    else requestAnimationFrame(next);
+  };
+  next();
 }
 
 function saveEditorView() {
@@ -401,14 +475,34 @@ function renderPages() {
   $('previous-sheet').disabled = $('page-up').disabled = index === 0;
   $('next-sheet').disabled = $('page-down').disabled = index === project.pages.length - 1;
   $('page-menu-title').textContent = nameOfPage(index);
-  const key = project.pages.map(entry => entry.id+entry.name+entry.status+entry.size).join(',');
+  const key = JSON.stringify(project.pages.map(entry => [entry.id, entry.name, entry.status, entry.size]));
   if (key !== pageListKey) {
-    pageObserver.disconnect();
-    visiblePages.clear();
-    $('board').innerHTML = project.pages.map((entry, position) =>
-      `<article class="page-sheet" data-sheet="${entry.id}" style="--sheet-width:${pageSize(entry).width}px;--sheet-height:${pageSize(entry).height}px"><button type="button" class="sheet-label" data-open-page="${entry.id}" aria-pressed="false">${nameOfPage(position)}${entry.name ? ` · ${escapeHtml(entry.name)}` : ''}${entry.status === 'done' ? ' ✓' : ''}</button><canvas width="1" height="1" tabindex="0" aria-label="${t("{0} — bấm để chỉnh sửa", nameOfPage(position))}"></canvas></article>`).join('');
-    $('page-jump').innerHTML = project.pages.map((entry, i) => `<option value="${entry.id}">${nameOfPage(i)} / ${project.pages.length}</option>`).join('');
-    for (const sheet of $('board').children) pageObserver.observe(sheet);
+    const board = $('board');
+    const existing = new Map(Array.from(board.children, sheet => [sheet.dataset.sheet, sheet]));
+    project.pages.forEach((entry, position) => {
+      let sheet = existing.get(entry.id);
+      const fresh = !sheet;
+      if (fresh) {
+        sheet = document.createElement('article');
+        sheet.className = 'page-sheet';
+        sheet.dataset.sheet = entry.id;
+        sheet.innerHTML = '<button type="button" class="sheet-label" aria-pressed="false"></button><canvas width="1" height="1" tabindex="0"></canvas>';
+        sheet.firstElementChild.dataset.openPage = entry.id;
+      }
+      const size = pageSize(entry);
+      sheet.style.setProperty('--sheet-width', `${size.width}px`);
+      sheet.style.setProperty('--sheet-height', `${size.height}px`);
+      if (board.children[position] !== sheet) board.insertBefore(sheet, board.children[position] || null);
+      if (fresh) pageObserver.observe(sheet);
+      existing.delete(entry.id);
+    });
+    for (const [id, sheet] of existing) {
+      pageObserver.unobserve(sheet);
+      visiblePages.delete(id);
+      sheet.remove();
+    }
+    $('page-jump').replaceChildren(...project.pages.map(entry => new Option('', entry.id)));
+    translatePageList();
     pageListKey = key;
   }
   $('page-jump').value = activePage;
@@ -425,12 +519,12 @@ function renderPages() {
     }
     activeSheet.classList.add('active');
     activeSheet.querySelector('.sheet-label').setAttribute('aria-pressed', 'true');
-    const size = pageSize(page());
-    canvas.width = size.width;
-    canvas.height = size.height;
     canvas.id = 'page-canvas';
     ctx = canvas.getContext('2d');
   }
+  const size = pageSize(page());
+  if (canvas.width !== size.width) canvas.width = size.width;
+  if (canvas.height !== size.height) canvas.height = size.height;
   updatePageScale();
   drawThumbnails();
 }
@@ -439,7 +533,10 @@ function translatePageList() {
   for (const [index, sheet] of Array.from($('board').children).entries()) {
     const entry = project.pages[index];
     const label = nameOfPage(index);
-    sheet.querySelector('.sheet-label').textContent = label + (entry.name ? ` · ${entry.name}` : '') + (entry.status === 'done' ? ' ✓' : '');
+    const button = sheet.querySelector('.sheet-label');
+    button.textContent = label + (entry.name ? ` · ${entry.name}` : '') + (entry.status === 'done' ? ' ✓' : '');
+    button.draggable = project.pages.length > 1;
+    button.title = button.draggable ? t("Kéo tên trang để đổi thứ tự.") : '';
     sheet.querySelector('canvas').setAttribute('aria-label', t("{0} — bấm để chỉnh sửa", label));
     $('page-jump').options[index].textContent = `${label} / ${project.pages.length}`;
   }
@@ -483,6 +580,88 @@ $('board').addEventListener('click', event => {
   const id = event.target.closest('[data-open-page]')?.dataset.openPage;
   if (id) focusPage(id);
 });
+const pageBoard = $('board');
+let draggedPage = null;
+let pageDropMarker = null;
+let pageDragPosition = null;
+let pageDragFrame = 0;
+
+function clearPageDropMarker() {
+  if (pageDropMarker) delete pageDropMarker.dataset.pageDrop;
+  pageDropMarker = null;
+}
+
+function pageDropTarget({ clientX, clientY }) {
+  const sheet = document.elementFromPoint(clientX, clientY)?.closest('.page-sheet')
+    || document.elementFromPoint(clientX - 18, clientY)?.closest('.page-sheet')
+    || document.elementFromPoint(clientX + 18, clientY)?.closest('.page-sheet');
+  if (!sheet || !pageBoard.contains(sheet) || sheet.dataset.sheet === draggedPage) return null;
+  const bounds = sheet.getBoundingClientRect();
+  return { sheet, after: clientX >= bounds.left + bounds.width / 2 };
+}
+
+function markPageDrop(target) {
+  if (pageDropMarker !== target?.sheet) clearPageDropMarker();
+  if (!target) return;
+  pageDropMarker = target.sheet;
+  const side = target.after ? 'after' : 'before';
+  if (pageDropMarker.dataset.pageDrop !== side) pageDropMarker.dataset.pageDrop = side;
+}
+
+function scrollForPageReorder() {
+  pageDragFrame = 0;
+  if (!pageDragPosition || !scrollAtStageEdge(pageDragPosition)) return;
+  markPageDrop(pageDropTarget(pageDragPosition));
+  pageDragFrame = requestAnimationFrame(scrollForPageReorder);
+}
+
+function clearPageDragPosition() {
+  pageDragPosition = null;
+  cancelAnimationFrame(pageDragFrame);
+  pageDragFrame = 0;
+  clearPageDropMarker();
+}
+
+pageBoard.addEventListener('dragstart', event => {
+  const label = event.target.closest('[data-open-page]');
+  if (!label || !project || project.pages.length < 2 || switching || exporting) {
+    if (label) event.preventDefault();
+    return;
+  }
+  draggedPage = label.dataset.openPage;
+  event.dataTransfer.setData(pageMime, draggedPage);
+  event.dataTransfer.effectAllowed = 'move';
+});
+
+pageBoard.addEventListener('dragover', event => {
+  if (!draggedPage || !event.dataTransfer.types.includes(pageMime)) return;
+  event.preventDefault();
+  pageDragPosition = { clientX: event.clientX, clientY: event.clientY };
+  const target = pageDropTarget(pageDragPosition);
+  markPageDrop(target);
+  if (!pageDragFrame) pageDragFrame = requestAnimationFrame(scrollForPageReorder);
+  event.dataTransfer.dropEffect = target ? 'move' : 'none';
+});
+
+pageBoard.addEventListener('dragleave', event => {
+  if (!pageBoard.contains(event.relatedTarget)) clearPageDragPosition();
+});
+
+pageBoard.addEventListener('dragend', () => {
+  draggedPage = null;
+  clearPageDragPosition();
+});
+
+pageBoard.addEventListener('drop', event => {
+  if (!draggedPage || !event.dataTransfer.types.includes(pageMime)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const target = pageDropTarget(event);
+  const source = draggedPage;
+  draggedPage = null;
+  clearPageDragPosition();
+  if (target) reorderPage(source, target.sheet.dataset.sheet, target.after);
+});
 $('page-jump').addEventListener('change', event => focusPage(event.target.value));
 function stepPage(offset) {
   const index = project?.pages.findIndex(entry => entry.id === activePage) ?? -1;
@@ -513,6 +692,7 @@ window.addEventListener('focus', () => {
 });
 
 function libraryAssetKind(asset) {
+  if (isVideoAsset(asset)) return 'video';
   if (asset.kind) return asset.kind;
   if (['Ảnh nền', 'Background image'].includes(asset.character)) return 'background';
   if (['Ảnh trên trang', 'Page image'].includes(asset.character)) return 'artwork';
@@ -536,8 +716,10 @@ function renderAssets({ openArtwork = false } = {}) {
   const cards = (entries) => `<div class="asset-grid">${entries.map(({asset, endpoint}, index) => {
     const state = imageTitle(asset.state) || assetDisplayFallback(asset, index);
     const rename = escapeHtml(t("Đổi tên ảnh {0}", state));
+    const thumbnail = isVideoAsset(asset) ? `<span class="asset-video-preview">${icon('video', 24)}</span>`
+      : `<img src="${assetUrl(asset, 'thumb', endpoint)}" alt="" loading="lazy" decoding="async" fetchpriority="low" draggable="false">`;
     return `<div class="asset-tile">
-      <button class="asset-card" type="button" draggable="true" data-asset="${asset.id}" title="${escapeHtml(t("{0} · Bấm để đặt vào khung đang chọn", state))}"><img src="${assetUrl(asset, 'thumb', endpoint)}" alt="" loading="lazy" decoding="async" fetchpriority="low" draggable="false"><span>${escapeHtml(state)}</span></button>
+      <button class="asset-card" type="button" draggable="true" data-asset="${asset.id}" title="${escapeHtml(t("{0} · Bấm để đặt vào khung đang chọn", state))}">${thumbnail}<span>${escapeHtml(state)}</span></button>
       <button type="button" class="icon-button rename-asset" data-rename-asset="${asset.id}" data-asset-title="${escapeHtml(state)}" aria-label="${rename}" title="${rename}">${icon('edit', 13)}</button>
     </div>`;
   }).join('')}</div>`;
@@ -566,7 +748,7 @@ function renderAssets({ openArtwork = false } = {}) {
           ${cards(entries)}
         </section>`).join('')}</div></div>`;
   }).join('');
-  const art = [['background', t("Ảnh nền khung")], ['artwork', t("Ảnh riêng của comic")]].map(([kind, label]) => {
+  const art = [['background', t("Ảnh nền khung")], ['artwork', t("Ảnh riêng của comic")], ['video', t("Video của comic")]].map(([kind, label]) => {
     const entries = otherImages.get(kind);
     if (!entries?.length) return '';
     const open = choosingBackground || filtering || (openArtwork && kind === 'artwork')
@@ -819,6 +1001,7 @@ function renderInspector() {
       ${resizeHint ? `<p class="property-caption">${resizeHint}</p>` : ''}
       <div class="frame-actions">${action('background', 'image', background ? t("Thay ảnh nền") : t("Tải ảnh nền"))}
       ${action('backgroundLibrary', 'folder', t("Chọn từ thư viện"))}
+      ${action('importVideo', 'video', t("Nhập video"))}
       ${background ? action('selectBackground', 'sliders', t("Chỉnh ảnh nền"))+action('cropBackground','fit',t("Dời / cắt ảnh nền")) : ''}
       ${resetPanels}</div>
       ${background ? opacityField(background, 'backgroundOpacity') : ''}</section>
@@ -833,7 +1016,9 @@ function renderInspector() {
       ${fold("Thiết lập trang", pageFields)}`;
     return;
   }
-  titleNode.textContent = item.type === 'bubble' ? textLayerLabel(item) : item.background ? t("Ảnh nền") : t("Ảnh");
+  const video = isVideoAsset(assetOf(item.asset));
+  titleNode.textContent = item.type === 'bubble' ? textLayerLabel(item)
+    : video ? t("Video") : item.background ? t("Ảnh nền") : t("Ảnh");
   const lockedSize = item.locked ? ' disabled' : '';
   const sizes = `<p class="property-caption">${t("{0} · Mũi tên: 1 px · Shift: 10 px", item.free ? t("Căn theo trang") : t("Căn theo khung {0}", item.panel + 1))}</p><div class="alignment-controls">${['left','center','right','top','middle','bottom'].map((key,i)=>`<button type="button" class="icon-button outlined" data-align="${key}" title="${[t("Căn trái"),t("Căn giữa ngang"),t("Căn phải"),t("Căn trên"),t("Căn giữa dọc"),t("Căn dưới")][i]}" aria-label="${[t("Căn trái"),t("Căn giữa ngang"),t("Căn phải"),t("Căn trên"),t("Căn giữa dọc"),t("Căn dưới")][i]}" ${item.locked ? 'disabled' : ''}>${icon('align'+key)}</button>`).join('')}</div><div class="fields">${input('x','X (px)',Math.round(item.x),rangeNumber(-1800,1800) + lockedSize)}${input('y','Y (px)',Math.round(item.y),rangeNumber(-2400,2400) + lockedSize)}${item.type === 'image' ? '' : input('w', t("Rộng (px)"), Math.round(item.w), rangeNumber(25, 1800) + lockedSize) + input('h', t("Cao (px)"), Math.round(item.h), rangeNumber(25, 2400) + lockedSize)}</div>`;
   const placement = select('placement', t("Hiển thị"), item.free ? 'page' : 'frame', {page:t("Tự do trên trang"),frame:t("Cắt theo khung")});
@@ -869,6 +1054,7 @@ function renderInspector() {
   } else {
     inspector.innerHTML = `<div class="image-selection-details">
       <p class="selection-note">${escapeHtml(assetName(item.asset) || t("Ảnh trên trang"))}</p>
+      ${video ? action('toggleVideo', 'video', t(images.get(item.asset)?.image.paused === false ? "Tạm dừng video" : "Phát video")) : ''}
       ${opacityField(item, 'opacity', t(item.background ? "Độ mờ ảnh nền" : "Độ mờ ảnh"))}
       <div class="image-size-fields" role="group" aria-label="${t("Kích thước trên trang")}">
         <p>${t("Kích thước trên trang")}</p>
@@ -876,11 +1062,19 @@ function renderInspector() {
           ${imageSizeField('w', t("Rộng (px)"), item.w, 1800, lockedSize)}
           ${imageSizeField('h', t("Cao (px)"), item.h, 2400, lockedSize)}
         </div>
+        <label class="aspect-lock">
+          <input type="checkbox" data-field="lockAspect"${item.lockAspect !== false ? ' checked' : ''}${lockedSize}>
+          ${t("Giữ tỷ lệ khung hình")}
+        </label>
       </div>
       </div>
       <div class="frame-actions">${action('cover', 'fit', t("Phủ kín khung"))}${action('contain', 'image', t("Vừa toàn bộ ảnh"))}</div>
       ${placement}
-      <div class="inspector-actions">${action('flip', 'flip', t("Lật ngang"))}${action('lock', item.locked ? 'lock' : 'unlock', item.locked ? t("Mở khóa") : t("Khóa vị trí"), Boolean(item.locked))}</div>${fold("Vị trí & kích thước", sizes)}`;
+      <div class="inspector-actions">
+        ${action('flip', 'flip', t("Lật ngang"), Boolean(item.flip))}
+        ${action('flipVertical', 'flipVertical', t("Lật dọc"), Boolean(item.flipVertical))}
+        ${action('lock', item.locked ? 'lock' : 'unlock', item.locked ? t("Mở khóa") : t("Khóa vị trí"), Boolean(item.locked))}
+      </div>${fold("Vị trí & kích thước", sizes)}`;
   }
   inspector.innerHTML += `<p class="context-tip">${t("Chuột phải để nhân bản, sắp lớp hoặc xóa.")}</p>`;
 }
@@ -908,6 +1102,7 @@ function chooseView(view, reveal = true) {
 }
 
 function choosePage(id) {
+  pauseVideos();
   pro?.reset();
   backgroundTarget = null;
   $('background-banner').hidden = true;
@@ -942,7 +1137,7 @@ function openProject(next, navigate = true) {
   autoFit = !(view?.autoFit === false && Number.isFinite(view.zoom));
   zoom = autoFit ? 0.5 : clamp(view.zoom, .12, 2);
   choosePage(initialPage.id);
-  images.clear();
+  clearMediaCache();
   past = [];
   future = [];
   revision = savedRevision = 0;
@@ -1046,12 +1241,9 @@ function addPage(copy = false, chapter) {
     const index = project.pages.findIndex((entry) => entry.id === activePage);
     const entry = copy
       ? { ...structuredClone(page()), id: uid() }
-      : { ...structuredClone(page()), id: uid(), items: [] };
+      : { id: uid(), layout: 'classic', size: page().size, chapter: page().chapter, status: 'draft', panels: [], items: [] };
     if (copy) entry.items.forEach((item) => { item.id = uid(); });
-    else {
-      delete entry.hideRepeatedText;
-      if (project.meta?.frameDefaults) applyFrameDefaults(entry, project.meta.frameDefaults);
-    }
+    else if (project.meta?.frameDefaults) applyFrameDefaults(entry, project.meta.frameDefaults);
     let insertAt = index + 1;
     if (chapter !== undefined) {
       Object.assign(entry, { chapter, name: '', status: 'draft' });
@@ -1064,15 +1256,24 @@ function addPage(copy = false, chapter) {
   scrollToPage();
 }
 
-function movePage(offset) {
-  if (!project) return;
-  const index = project.pages.findIndex((entry) => entry.id === activePage);
-  if (!project.pages[index + offset]) return;
+function reorderPage(sourceId, targetId, after) {
+  if (!project || sourceId === targetId) return false;
+  const from = project.pages.findIndex(entry => entry.id === sourceId);
+  const target = project.pages.findIndex(entry => entry.id === targetId);
+  if (from < 0 || target < 0) return false;
+  const to = target + Number(after) - Number(from < target);
+  if (from === to) return false;
   change(() => {
-    const [entry] = project.pages.splice(index, 1);
-    project.pages.splice(index + offset, 0, entry);
+    const [entry] = project.pages.splice(from, 1);
+    project.pages.splice(to, 0, entry);
   });
-  scrollToPage();
+  return true;
+}
+
+function movePage(offset) {
+  const index = project?.pages.findIndex(entry => entry.id === activePage) ?? -1;
+  const target = project?.pages[index + offset];
+  if (target && reorderPage(activePage, target.id, offset > 0)) scrollToPage();
 }
 
 function removePage() {
@@ -1197,7 +1398,7 @@ async function addAsset(id, index = selectedPanel, position, background = false)
         images.set(id, entry);
       }
       if (background) page().items = page().items.filter(item => !(item.background && item.panel === target));
-      place(imagePlacement(id, image, panel, target, position, background));
+      place(imagePlacement(id, mediaDimensions(image), panel, target, position, background));
     });
   } catch (error) {
     toast(error.message);
@@ -1206,7 +1407,7 @@ async function addAsset(id, index = selectedPanel, position, background = false)
 
 function fitImage(mode) {
   const item = selected();
-  const image = item?.type === 'image' && getImage(item.asset);
+  const image = item?.type === 'image' && mediaDimensions(getImage(item.asset));
   if (!image?.naturalWidth) return;
   change(() => {
     const frame = frames()[item.panel] || frames()[0];
@@ -1327,6 +1528,31 @@ const inspectorActions = {
     scheduleDraw();
   },
   cropBackground: () => {const item=page().items.find(i=>i.background&&i.panel===selectedPanel&&!i.free);if(!item)return;change(()=>{item.locked=false;selection=item.id;});toast(t("Kéo ảnh để chọn vùng hiển thị; kéo góc để phóng ảnh. Khóa vị trí khi hoàn tất."));},
+  importVideo: () => {
+    if (importing || switching || exporting || selectedPanel === null) return;
+    videoRequest = { projectId: project.id, pageId: activePage, panel: selectedPanel };
+    $('panel-video-file').click();
+  },
+  toggleVideo: async () => {
+    const item = selected();
+    if (!isVideoAsset(assetOf(item?.asset))) return;
+    try {
+      const { image, ready } = imageEntry(item.asset);
+      if (!image.paused) pauseVideos();
+      else {
+        if (image.readyState < 2) await ready;
+        if (selected()?.id !== item.id || $('editor').hidden) return;
+        pauseVideos(image);
+        const playback = videoPlayback;
+        await image.play();
+        paintVideoFrames(image, item.asset, playback);
+      }
+      renderInspector();
+      scheduleDraw();
+    } catch (error) {
+      toast(error.message);
+    }
+  },
   background: () => {
     backgroundRequest = { projectId: project.id, pageId: activePage, panel: selectedPanel ?? 0 };
     $('background-file').click();
@@ -1370,6 +1596,7 @@ const inspectorActions = {
   deleteItem: () => removeItem(),
   duplicateItem: () => pro?.command('duplicate'),
   flip: () => change(() => { selected().flip = !selected().flip; }),
+  flipVertical: () => change(() => { selected().flipVertical = !selected().flipVertical; }),
   bold: () => change(() => { selected().bold = !selected().bold; }),
   italic: () => change(() => { selected().italic = !selected().italic; }),
   autoFit: () => change(() => { selected().autoFit = selected().autoFit === false; }),
@@ -1432,6 +1659,13 @@ function changeInspectorValue(control, commit = true) {
 
   const current = page();
   const item = selected();
+  if (key === 'lockAspect') {
+    if (item?.type === 'image' && !item.locked && (item.lockAspect !== false) !== control.checked) {
+      change(() => { item.lockAspect = control.checked; });
+      inspector.querySelector('[data-field="lockAspect"]')?.focus({ preventScroll: true });
+    }
+    return;
+  }
   if (key === 'placement' && item) {
     change(() => { item.free = value === 'page'; if (item.free) item.background = false; });
     return;
@@ -1519,7 +1753,7 @@ function changeInspectorValue(control, commit = true) {
       return;
     }
     if (item.locked && ['x','y','w','h','rotation'].includes(key)) return;
-    if (numeric && (key === 'w' || key === 'h') && item.type === 'image') {
+    if (numeric && (key === 'w' || key === 'h') && item.type === 'image' && item.lockAspect !== false) {
       const other = key === 'w' ? 'h' : 'w';
       const ratio = item[other] / item[key];
       value = Math.min(value, (other === 'w' ? 1800 : 2400) / ratio);
@@ -1683,6 +1917,7 @@ function clearCanvasSelection() {
 
 stage.addEventListener('pointerdown', (event) => {
   if (event.button !== 0 || pointer || !page()) return;
+  if (!space && event.target.closest('[data-open-page]')) return;
   if (tool === 'hand' || space) {
     pointer = { mode: 'pan', id: event.pointerId, clientX: event.clientX, clientY: event.clientY, top: stage.scrollTop, left: stage.scrollLeft };
     stage.setPointerCapture(event.pointerId);
@@ -1771,9 +2006,7 @@ function canMoveAcrossPages(gesture) {
   return gesture?.mode === 'move' && !gesture.item.locked && !gesture.item.background;
 }
 
-function scrollDuringPageDrag(gesture) {
-  if (!gesture.moved || !gesture.moveEvent) return;
-  const { clientX, clientY } = gesture.moveEvent;
+function scrollAtStageEdge({ clientX, clientY }) {
   const bounds = stage.getBoundingClientRect();
   if (clientY < bounds.top || clientY >= bounds.top + stage.clientHeight) return;
   const x = clientX - bounds.left;
@@ -1783,7 +2016,11 @@ function scrollDuringPageDrag(gesture) {
   if (!movement) return;
   const before = stage.scrollLeft;
   stage.scrollLeft += Math.sign(movement) * Math.max(1, Math.abs(movement) / 4);
-  if (stage.scrollLeft !== before) {
+  return stage.scrollLeft !== before;
+}
+
+function scrollDuringPageDrag(gesture) {
+  if (gesture.moved && gesture.moveEvent && scrollAtStageEdge(gesture.moveEvent)) {
     gesture.sample = gesture.moveEvent;
     scheduleDraw();
   }
@@ -1919,7 +2156,8 @@ function applyPendingDrag() {
     const control=inspector.querySelector('[data-field="rotation"]');
     if(control) control.value=Math.round(item.rotation);
   } else if (pointer.mode === 'size') {
-    Object.assign(item, resizeFromCorner(base, pointer.corner, dx, dy));
+    const keepAspect = (base.lockAspect !== false) !== event.shiftKey;
+    Object.assign(item, resizeFromCorner(base, pointer.corner, dx, dy, keepAspect));
     if (item.type === 'image') {
       for (const axis of ['w', 'h']) {
         const control = inspector.querySelector(`.image-size-fields [data-field="${axis}"]`);
@@ -2638,6 +2876,7 @@ async function loadCover(target) {
   if (!target.isConnected) return;
   const sources = new Map();
   for (const asset of cover.assets) {
+    if (isVideoAsset(asset)) continue;
     if (!target.isConnected) return;
     const { ready } = loadAssetImage(asset, 'thumb', `${endpoint}/assets`);
     const image = await ready.catch(() => null);
@@ -3073,6 +3312,7 @@ async function returnHome() {
     viewingTrash = false;
     await loadHome();
     $('editor').hidden = true;
+    pauseVideos();
     pro?.paint();
     $('home').hidden = false;
     if (window.location.hash) window.history.pushState(null, '', window.location.pathname + window.location.search);
@@ -3109,6 +3349,7 @@ window.addEventListener('popstate', async () => {
       await loadHome();
       if (version !== navigationVersion) return;
       $('editor').hidden = true;
+      pauseVideos();
       pro?.paint();
       $('home').hidden = false;
       window.scrollTo(0, top);
@@ -3311,11 +3552,14 @@ function setExportDestination(label, path) {
 function updateExportInfo() {
   if (!project || exporting) return;
   clearExportResult();
+  $('export-video-hint').hidden = true;
   $('export-submit-label').textContent = t("Xuất ngay");
   try {
     const range = $('export-pages').value;
     const indexes = selectedPageIndexes(range, project.pages.length);
     const scale = Number($('export-scale').value);
+    $('export-video-hint').hidden = !indexes.some(index => project.pages[index].items
+      .some(item => !item.hidden && isVideoAsset(assetOf(item.asset))));
     const dimensions = new Set(indexes.map(index => {
       const size = pageSize(project.pages[index]);
       return `${size.width * scale} × ${size.height * scale}`;
@@ -3410,7 +3654,7 @@ async function exportPages() {
         }
         drawPage(outputCtx, entry, id => originals.get(id)?.image, { repeatedText });
       } finally {
-        for (const { image } of originals.values()) image.src = '';
+        for (const { image } of originals.values()) releaseMedia(image);
       }
       const blob=await png(output);
       await api(`${jobPath}/${index + 1}`, { method: 'PUT', body: blob });
@@ -3577,7 +3821,9 @@ function openContextMenu(clientX, clientY, point, item, frameIndex) {
   let contents;
   if (item) {
     contents = item.type === 'bubble' ? command('editText','type',t(item.style === 'text' ? "Sửa chữ tự do" : "Sửa lời thoại"),'↵')
-      : command('cover','fit',t("Phủ kín khung")) + command('contain','image',t("Vừa toàn bộ ảnh")) + command('flip','flip',t("Lật ngang")) + command('lock', item.locked ? 'unlock' : 'lock', item.locked ? t("Mở khóa vị trí") : t("Khóa vị trí"));
+      : command('cover','fit',t("Phủ kín khung")) + command('contain','image',t("Vừa toàn bộ ảnh"))
+        + command('flip','flip',t("Lật ngang")) + command('flipVertical','flipVertical',t("Lật dọc"))
+        + command('lock', item.locked ? 'unlock' : 'lock', item.locked ? t("Mở khóa vị trí") : t("Khóa vị trí"));
     if (item.group && page().items.filter(entry => entry.group === item.group).length > 1) {
       const locked = page().items.filter(entry => entry.group === item.group).every(entry => entry.locked);
       contents = command('toggleGroupLock', locked ? 'unlock' : 'lock', t(locked ? "Mở khóa nhóm" : "Khóa nhóm"))
@@ -3753,6 +3999,50 @@ inspector.addEventListener('toggle', event => {
   }
 }, true);
 
+$('panel-video-file').addEventListener('change', async ({ target }) => {
+  const request = videoRequest;
+  const file = target.files[0];
+  target.value = '';
+  videoRequest = null;
+  if (!file || !request || !project || importing || switching || exporting) return;
+  const extension = /\.(mp4|webm)$/i.exec(file.name)?.[1].toLowerCase();
+  if (!extension || file.size > videoLimit) {
+    toast(t("Chọn video MP4 hoặc WebM, tối đa 100 MB."));
+    return;
+  }
+  const url = URL.createObjectURL(file);
+  importing = true;
+  try {
+    const video = await loadVideo(url, file.name).ready;
+    const dimensions = mediaDimensions(video);
+    releaseMedia(video);
+    if (project.id !== request.projectId) return;
+    const id = uid();
+    const state = file.name.slice(0, -(extension.length + 1)).normalize('NFC');
+    const key = `${assetSlug(state) || 'video'}-${importTimestamp()}--${id}.${extension}`;
+    await api(`${projectApi()}/assets/${key}`, { method: 'PUT', body: file });
+    const targetPage = project.pages.find(entry => entry.id === request.pageId);
+    const panel = targetPage && geometry(targetPage).panels[request.panel];
+    if (panel && targetPage.id === activePage) setTool('select');
+    change(() => {
+      project.assets.push({ id, key, character: t("Video của comic"), state, kind: 'video' });
+      if (!panel) return;
+      const item = imagePlacement(id, dimensions, panel, request.panel);
+      if (targetPage.id === activePage) place(item);
+      else targetPage.items.push(item);
+    });
+    renderAssets();
+    await flushSave();
+    if (panel && targetPage.id === activePage) setPanel('properties', true);
+    toast(t(panel ? "Đã đặt video vào khung." : "Đã lưu video vào thư viện comic."));
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    importing = false;
+    URL.revokeObjectURL(url);
+  }
+});
+
 $('background-file').addEventListener('change', async event => {
   const file = event.target.files[0];
   const request = backgroundRequest;
@@ -3808,7 +4098,8 @@ pro=installStudio({
  panel:setPanel,view:chooseView,focus:focusPage,zoom:zoomTo,
  panelEdgeAt: selectedPanelEdgeAt,
  hit:(x,y,includeLockedGroups)=>findItem(x,y,panelAt(x,y),includeLockedGroups),handle:(x,y)=>onHandle(selected(),x,y)||onRotationHandle(selected(),x,y),panning:()=>space||tool==='hand',
- assets:renderAssets,toast,api,endpoint:projectApi,flush:flushSave,assetUrl,split:splitFrame,
+ assets:renderAssets,toast,api,endpoint:projectApi,flush:flushSave,assetUrl,
+ isVideoAsset: id => isVideoAsset(assetOf(id)), split:splitFrame,
  addChapterPage: chapter => addPage(false, chapter),
  drawPage: (target, model) => {
    const size = pageSize(model);
@@ -3839,7 +4130,24 @@ $('package-file').addEventListener('change',async event=>{
  const data=JSON.parse(await file.text());
  if(data.format!=='comic-studio-1'||!Array.isArray(data.project?.pages)||!data.project.pages.length||data.project.pages.length>200||!Array.isArray(data.files)||!Array.isArray(data.project.assets))throw Error(t("Gói dự án không hợp lệ."));
  const checked=[];
- for(const a of data.project.assets){const f=data.files.find(f=>f.key===a.key);if(!f||!/^data:image\/(png|jpeg|webp|gif|svg\+xml);base64,/.test(f.data)||!/^[-a-zA-Z0-9]+\.(png|jpg|jpeg|webp|gif|svg)$/.test(a.key))throw Error(t("Ảnh trong gói không hợp lệ."));const blob=await (await fetch(f.data)).blob();if(blob.size>24*1024*1024||!(await checkImage(blob)))throw Error(t("Ảnh hỏng hoặc quá lớn."));checked.push({key:a.key,blob});}
+ for (const asset of data.project.assets) {
+   const file = data.files.find(entry => entry.key === asset.key);
+   const video = isVideoAsset(asset);
+   const mime = video ? /^data:video\/(mp4|webm);base64,/ : /^data:image\/(png|jpeg|webp|gif|svg\+xml);base64,/;
+   if (!file || !mime.test(file.data) || !/^[-a-zA-Z0-9]+\.(png|jpg|jpeg|webp|gif|svg|mp4|webm)$/.test(asset.key)) {
+     throw Error(t("Tệp trong gói không hợp lệ."));
+   }
+   const blob = await (await fetch(file.data)).blob();
+   if (video) {
+     if (blob.size > videoLimit) throw Error(t("Video tối đa 100 MB."));
+     const url = URL.createObjectURL(blob);
+     try { releaseMedia(await loadVideo(url, asset.state).ready); }
+     finally { URL.revokeObjectURL(url); }
+   } else if (blob.size > 24 * 1024 * 1024 || !(await checkImage(blob))) {
+     throw Error(t("Ảnh hỏng hoặc quá lớn."));
+   }
+   checked.push({ key: asset.key, blob });
+ }
  for(const p of data.project.pages){if(typeof p.id!=='string'||!/^[a-zA-Z0-9-]+$/.test(p.id)||!Array.isArray(p.items)||!layouts[p.layout])throw Error(t("Trang trong gói không hợp lệ."));}
  toast(t("Đang nhập gói thành truyện mới…"));const next=await api('/api/projects',{method:'POST',json:{title:(data.project.title||t("Truyện"))+t(" · bản nhập"),folderId,layout:'single'}});
  for(const a of checked)await api(`/api/projects/${next.id}/assets/${a.key}`,{method:'PUT',body:a.blob});
@@ -3989,7 +4297,7 @@ $('manage-project-form').addEventListener('submit',event=>{
   event.preventDefault();void dialogTask($('manage-project-dialog'),async()=>{
     await flushSave();
     await api(`/api/projects/${managedProject.id}/manage`,{method:'POST',json:{action:manageAction,updatedAt:managedProject.updatedAt,title:$('manage-project-name').value.trim().normalize('NFC'),folderId:$('manage-project-folder').value||null}});
-    if(project?.id===managedProject.id){project=null;images.clear();}
+    if(project?.id===managedProject.id){project=null;clearMediaCache();}
     await loadHome();toast(manageAction==='trash'?t("Đã chuyển vào Thùng rác. Có thể khôi phục từ thanh bên."):t("Đã cập nhật truyện."));
   });
 });
