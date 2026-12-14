@@ -185,6 +185,8 @@ struct Studio {
 struct ExportJob {
     project: Uuid,
     count: usize,
+    video: bool,
+    transcode: Option<PathBuf>,
     written: HashSet<usize>,
     staging: String,
     prefix: String,
@@ -1536,7 +1538,11 @@ fn valid_export_filename(name: &str) -> bool {
     matches!(name, "truyen.pdf" | "truyen.cbz")
         || name
             .strip_prefix("trang-")
-            .and_then(|number| number.strip_suffix(".png"))
+            .and_then(|number| {
+                number
+                    .strip_suffix(".png")
+                    .or_else(|| number.strip_suffix(".mp4"))
+            })
             .is_some_and(|number| number.len() == 3 && number.bytes().all(|c| c.is_ascii_digit()))
 }
 
@@ -1629,10 +1635,21 @@ async fn begin_export(studio: &Studio, id: Uuid, path: &Path, body: Body) -> Res
         .filter(|n| (1..=200).contains(n))
         .ok_or_else(|| Failure::bad("Số trang xuất không hợp lệ."))? as usize;
     let token = Uuid::new_v4();
+    let video = input["format"] == "mp4";
+    let transcode = if video && input["transcode"] == true {
+        Some(
+            preview_tool("ffmpeg")
+                .ok_or_else(|| Failure::bad("Cần FFmpeg để xuất MP4 trên trình duyệt này."))?,
+        )
+    } else {
+        None
+    };
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
     let job = ExportJob {
         project: id,
         count,
+        video,
+        transcode,
         written: HashSet::new(),
         staging: format!(".export-{token}"),
         prefix: format!("{stamp}-{}", &token.simple().to_string()[..6]),
@@ -1671,6 +1688,58 @@ async fn begin_export(studio: &Studio, id: Uuid, path: &Path, body: Body) -> Res
     Ok(created(json!({"token":token})))
 }
 
+async fn store_export_video(file: PathBuf, body: Body, ffmpeg: Option<&Path>) -> Result<()> {
+    let Some(ffmpeg) = ffmpeg else {
+        return store_video(&file, body).await;
+    };
+    let source = file.with_extension("webm");
+    store_video(&source, body).await?;
+    let input = source.clone();
+    let output = file.clone();
+    let command = ffmpeg.to_owned();
+    let encoded = tokio::task::spawn_blocking(move || {
+        Command::new(command)
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "matroska",
+                "-i",
+            ])
+            .arg(input)
+            .args([
+                "-map",
+                "0:v:0",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(output)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    })
+    .await;
+    let _ = fs::remove_file(source).await;
+    if matches!(encoded, Ok(Ok(status)) if status.success()) {
+        Ok(())
+    } else {
+        let _ = fs::remove_file(file).await;
+        Err(Failure::bad("FFmpeg không tạo được tệp MP4."))
+    }
+}
+
 async fn export_request(
     studio: &Studio,
     id: Uuid,
@@ -1694,7 +1763,7 @@ async fn export_request(
     let staging = project_path.join(&job.staging);
     match (method, rest) {
         (Method::PUT, ["document", name]) => {
-            let valid = matches!(*name, "truyen.pdf" | "truyen.cbz");
+            let valid = !job.video && matches!(*name, "truyen.pdf" | "truyen.cbz");
             if !valid {
                 return Err(Failure::missing());
             }
@@ -1711,11 +1780,16 @@ async fn export_request(
             if job.written.contains(&index) {
                 return Err(Failure::conflict("Trang này đã được gửi."));
             }
-            let bytes = read_body(body, IMAGE_LIMIT).await?;
-            if !bytes.starts_with(PNG) {
-                return Err(Failure::bad("Trang xuất phải là ảnh PNG."));
+            if job.video {
+                let file = staging.join(format!("trang-{index:03}.mp4"));
+                store_export_video(file, body, job.transcode.as_deref()).await?;
+            } else {
+                let bytes = read_body(body, IMAGE_LIMIT).await?;
+                if !bytes.starts_with(PNG) {
+                    return Err(Failure::bad("Trang xuất phải là ảnh PNG."));
+                }
+                fs::write(staging.join(format!("trang-{index:03}.png")), bytes).await?;
             }
-            fs::write(staging.join(format!("trang-{index:03}.png")), bytes).await?;
             job.written.insert(index);
             Ok(ok(json!({"index":index})))
         }

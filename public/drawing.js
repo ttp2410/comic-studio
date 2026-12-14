@@ -1,5 +1,5 @@
 import { t } from './i18n.js';
-import { geometry, panelPath, sketchPanelStrokes, clamp, frameBorder, resizeCorners } from './geometry.js';
+import { geometry, panelPath, panelDimensions, sketchPanelStrokes, clamp, frameBorder, resizeCorners } from './geometry.js';
 
 export const fonts = {
   handcaps: {get name() { return t("Patrick Hand SC · Comic chữ hoa"); },css:'"Patrick Hand SC", "Be Vietnam Pro", sans-serif'},
@@ -368,7 +368,7 @@ export function drawPage(ctx, page, getImage, preview = {}) {
     ctx.fill(path);
     ctx.save();
     ctx.clip(path);
-    if (preview.guides && !items.length) {
+    if (preview.guides && !items.length && !preview.dimensionPanels?.includes(index)) {
       ctx.fillStyle = theme.label;
       ctx.font = `400 ${14 / zoom}px ${theme.labelFont || fonts.hand.css}`;
       ctx.textAlign = 'center';
@@ -417,6 +417,23 @@ export function drawPage(ctx, page, getImage, preview = {}) {
   if (repeat && !page.hideRepeatedText) drawRepeatedText(ctx, repeat, { w: WIDTH, h: HEIGHT });
   if (preview.editLayout) drawGuides(ctx, [topGuide, ...guides], zoom, preview.divider, theme);
   else if (preview.panelEdges?.length) drawGuides(ctx, preview.panelEdges, zoom, preview.divider, theme, false);
+  for (const index of preview.dimensionPanels || []) {
+    const panel = panels[index];
+    const x = panel.points.reduce((sum, point) => sum + point[0], 0) / panel.points.length;
+    const y = panel.points.reduce((sum, point) => sum + point[1], 0) / panel.points.length;
+    ctx.font = `600 ${14 / zoom}px ${theme.labelFont || fonts.hand.css}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const label = panelDimensions(panel);
+    const w = ctx.measureText(label).width + 20 / zoom;
+    const h = 25 / zoom;
+    ctx.beginPath();
+    ctx.roundRect(x - w / 2, y - h / 2, w, h, 6 / zoom);
+    ctx.fillStyle = theme.galaxy;
+    ctx.fill();
+    ctx.fillStyle = '#fff';
+    ctx.fillText(label, x, y);
+  }
   const selected = preview.item && page.items.find(item => item.id === preview.item);
   if (selected && !selected.hidden) {
     const { x, y, w, h } = selected;
@@ -428,7 +445,7 @@ export function drawPage(ctx, page, getImage, preview = {}) {
     ctx.strokeStyle = theme.galaxy;
     ctx.lineWidth = 1.5 / zoom;
     ctx.strokeRect(x, y, w, h);
-    if (!selected.locked) {
+    if (!selected.locked && !preview.crop) {
       ctx.beginPath();
       ctx.moveTo(x+w/2,y);
       ctx.lineTo(x+w/2,y-28/zoom);
@@ -436,6 +453,8 @@ export function drawPage(ctx, page, getImage, preview = {}) {
       ctx.beginPath();
       ctx.arc(x+w/2,y-28/zoom,6/zoom,0,Math.PI*2);
       ctx.fillStyle = '#ffffff'; ctx.fill(); ctx.stroke();
+    }
+    if (!selected.locked || preview.crop) {
       ctx.fillStyle = theme.aqua;
       for (const [sideX, sideY] of resizeCorners) {
         const left = x + (sideX > 0 ? w : 0) - handle / 2;

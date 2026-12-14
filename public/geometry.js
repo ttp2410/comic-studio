@@ -213,6 +213,25 @@ function valid({ panels, size }) {
   }));
 }
 
+export const panelDimensions = panel => `${Math.round(panel.w)} × ${Math.round(panel.h)} px`;
+
+export function refitBackground(item, from, to) {
+  if (!from || !to || !(item.w > 0 && item.h > 0)) return {};
+  // Older projects stored only the rectangle for a fitted background.
+  const fitsInside = (item.w < from.w - .01 && Math.abs(item.h - from.h) < .01)
+    || (item.h < from.h - .01 && Math.abs(item.w - from.w) < .01);
+  const backgroundFit = item.backgroundFit ?? (fitsInside ? 'contain' : 'cover');
+  const fit = backgroundFit === 'contain' ? Math.min : Math.max;
+  const scale = fit(to.w / item.w, to.h / item.h) / fit(from.w / item.w, from.h / item.h);
+  return {
+    backgroundFit,
+    w: item.w * scale,
+    h: item.h * scale,
+    x: to.x + to.w / 2 + (item.x - from.x - from.w / 2) * scale,
+    y: to.y + to.h / 2 + (item.y - from.y - from.h / 2) * scale
+  };
+}
+
 export function resizePage(page, sizeKey) {
   if (!Object.hasOwn(pageSizes, sizeKey)) return null;
   const from = geometry(page);
@@ -229,10 +248,13 @@ export function resizePage(page, sizeKey) {
   }
   const bounds = size => ({ x: 0, y: 0, w: size.width, h: size.height });
   result.items = page.items.map(item => {
+    if (item.background && !item.free) {
+      return { ...item, ...refitBackground(item, from.panels[item.panel], to.panels[item.panel]) };
+    }
     const source = (!item.free && from.panels[item.panel]) || bounds(from.size);
     const target = (!item.free && to.panels[item.panel]) || bounds(to.size);
     const scaleX = target.w / source.w, scaleY = target.h / source.h;
-    const scale = item.background && !item.free ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
+    const scale = Math.min(scaleX, scaleY);
     const w = item.w * scale, h = item.h * scale;
     const x = target.x + (item.x + item.w / 2 - source.x) * scaleX - w / 2;
     const y = target.y + (item.y + item.h / 2 - source.y) * scaleY - h / 2;

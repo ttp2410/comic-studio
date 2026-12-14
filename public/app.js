@@ -4,7 +4,7 @@ import {zipStore,rasterPdf,selectedPageIndexes} from './exports.js';
 import { icon, languageFlag } from './icons.js';
 import { uid } from './ids.js';
 import { fonts, drawPage, drawBubble, includesPoint, localPoint, bubbleStyles, repeatedTextBounds } from './drawing.js';
-import { WIDTH, HEIGHT, layouts, clamp, geometry, panelPath, spacingOf, dividerValues, adjustedDivider, adjustedSpacing, adjustedTopSpace, topSpaceOf, panelResizeEdges, frameBorder, splitCells, pageSize, pageSizes, resizePage, resizeFromCorner } from './geometry.js';
+import { WIDTH, HEIGHT, layouts, clamp, geometry, panelPath, spacingOf, dividerValues, adjustedDivider, adjustedSpacing, adjustedTopSpace, topSpaceOf, panelResizeEdges, panelDimensions, refitBackground, frameBorder, splitCells, pageSize, pageSizes, resizePage, resizeFromCorner } from './geometry.js';
 
 const $ = (id) => document.getElementById(id);
 let pro;
@@ -106,6 +106,7 @@ const page = () => project?.pages.find((entry) => entry.id === activePage);
 const frames = () => geometry(page()).panels;
 const divider = () => geometry(page()).guides.find(guide => guide.key === currentDivider);
 const selected = () => page()?.items.find((item) => item.id === selection);
+const positionLocked = item => item.locked && !(tool === 'crop' && item.background && item.id === selection);
 const assetOf = (id) => project?.assets.find((asset) => asset.id === id);
 const assetName = (id) => imageTitle((sharedCharacters.find(asset => asset.id === id) || assetOf(id))?.state || '');
 const projectApi = () => `/api/projects/${project.id}`;
@@ -388,9 +389,10 @@ function paintActivePage() {
   const model = preview ? { ...page(), items: page().items.filter(item => !preview.ids.has(item.id)) } : page();
   drawPage(ctx, model, getImage, {
     guides: true, panel: selectedPanel, item: preview || pro?.selectedIds().length > 1 ? null : selection, zoom,
-    editLayout: tool === 'layout', divider: currentDivider, theme: canvasTheme,
+    editLayout: tool === 'layout', divider: currentDivider, theme: canvasTheme, crop: tool === 'crop',
     panelEdges: tool === 'select' && !selection && selectedPanel !== null
       ? panelResizeEdges(model, selectedPanel) : [],
+    dimensionPanels: pointer?.mode === 'divider' ? pointer.dimensionPanels : [],
     repeatedText: project.meta?.repeatedText
   });
 }
@@ -878,9 +880,9 @@ for (const type of ['input', 'change']) {
   });
 }
 
-function select(name, label, value, options) {
+function select(name, label, value, options, fontPreview = false) {
   const choices = Object.entries(options).map(([key, title]) => (
-    `<option value="${key}" ${key === value ? 'selected' : ''}>${title}</option>`
+    `<option value="${key}" ${key === value ? 'selected' : ''}${fontPreview && fonts[key] ? ` style="font-family:${escapeHtml(fonts[key].css)}"` : ''}>${title}</option>`
   )).join('');
   return field(name, label, `<select FIELD>${choices}</select>`);
 }
@@ -890,7 +892,11 @@ function action(name, symbol, label, pressed) {
 }
 
 const bubbleLabels = () => Object.fromEntries(Object.entries(bubbleStyles).map(([key, entry]) => [key, entry.name]));
-const fontLabels = () => Object.fromEntries(Object.entries(fonts).filter(([key]) => ['hand','handcaps','nunito','vietnam','roboto'].includes(key)).map(([key, entry]) => [key, entry.name]));
+const fontChoices = ['hand', 'handcaps', 'nunito', 'vietnam', 'roboto'];
+function fontLabels(current) {
+  const keys = Object.hasOwn(fonts, current) && !fontChoices.includes(current) ? [...fontChoices, current] : fontChoices;
+  return Object.fromEntries(keys.map(key => [key, fonts[key].name.split(' · ')[0]]));
+}
 const borderLabels = () => ({solid:t("Nét liền"),dashed:t("Nét đứt"),dotted:t("Nét chấm"),'hand-drawn':t("Vẽ tay"),none:t("Không viền")});
 const borderKeys = ['borderColor', 'borderWidth', 'borderStyle'];
 const rangeNumber = (min, max, step = 1) => `type="number" min="${min}" max="${max}" step="${step}"`;
@@ -952,12 +958,48 @@ function imageSizeField(name, label, value, max, disabled) {
   return field(name, label, `<input FIELD ${rangeNumber(25, max)} inputmode="numeric" value="${Math.round(value)}"${disabled}>`);
 }
 
+function panelsOnGuide(model, key) {
+  return geometry(model).panels.flatMap((_, index) =>
+    panelResizeEdges(model, index).some(edge => edge.key === key) ? [index] : []);
+}
+
+function panelSizeReadout(panels, indexes) {
+  return `<div class="panel-sizes">${indexes.map(index => `<div>
+    <span>${indexes.length === 1 ? t("Kích thước khung") : t("Khung {0}", index + 1)}</span>
+    <output data-frame-size="${index}">${panelDimensions(panels[index])}</output>
+  </div>`).join('')}</div>`;
+}
+
+function refreshPanelSizes(panels) {
+  for (const output of inspector.querySelectorAll('[data-frame-size]')) {
+    const panel = panels[output.dataset.frameSize];
+    if (panel) output.textContent = panelDimensions(panel);
+  }
+}
+
+function resizePanelBackgrounds(model, before, baseline = model.items) {
+  const after = geometry(model).panels;
+  for (const [index, source] of baseline.entries()) {
+    if (source.background && !source.free) {
+      Object.assign(model.items[index], refitBackground(source, before[source.panel], after[source.panel]));
+    }
+  }
+  return after;
+}
+
+function editPanelGeometry(model, mutate) {
+  const before = geometry(model).panels;
+  mutate();
+  refreshPanelSizes(resizePanelBackgrounds(model, before));
+}
+
 function renderInspector() {
   renderLayers();
   const current = page();
   if (!current) return;
   const item = selected();
   const titleNode = $('selection-title');
+  if (tool === 'crop' && !item?.background) setTool('select');
   if (!item) {
     const frame = frames()[selectedPanel];
     const guide = tool === 'layout' ? divider() : null;
@@ -971,11 +1013,12 @@ function renderInspector() {
       <p class="property-caption">${t("Viền mặc định · Khung chỉnh riêng sẽ giữ kiểu riêng.")}</p>
       <div class="fields">${input('pageBorderColor', t("Màu viền chung"), pageBorder.borderColor, 'type="color"')}${input('pageBorderWidth', t("Độ dày chung (px)"), pageBorder.borderWidth, rangeNumber(0,32,.5))}</div>
       ${select('pageBorderStyle', t("Kiểu viền chung"), pageBorder.borderStyle, borderLabels())}
-      <div class="inspector-actions">${action('showLayouts', 'layouts', t("Chọn bố cục"))}${action('editLayout', 'cursor', t("Chỉnh khung"), tool === 'layout')}</div>`;
+      <div class="inspector-actions">${action('showLayouts', 'layouts', t("Chọn bố cục"))}${!frame ? action('editLayout', 'cursor', t("Chỉnh khung"), tool === 'layout') : ''}</div>`;
     const resetPanels = action('resetPanels', 'undo', t("Đặt lại khung"));
     if (tool === 'layout' && currentDivider === 'page-top') {
       titleNode.textContent = t("Khoảng trống đầu trang");
       inspector.innerHTML = `<p class="selection-note">${t("Kéo mép trên xuống để chừa chỗ cho tag chung.")}</p>
+        ${panelSizeReadout(frames(), panelsOnGuide(current, currentDivider))}
         ${input('topSpace', t("Khoảng trống đầu trang (px)"), topSpaceOf(current), rangeNumber(0, size.height))}
         <div class="inspector-actions">${resetPanels}</div>${fold("Thiết lập trang", pageFields)}`;
       return;
@@ -984,6 +1027,7 @@ function renderInspector() {
     if (guide) {
       const pair = dividerValues(current, guide);
       inspector.innerHTML = `<p class="selection-note">${t("Kéo hai đầu để tạo độ xéo. Kéo nút giữa để dời đường chia.")}</p>
+        ${panelSizeReadout(frames(), panelsOnGuide(current, guide.key))}
         <div class="fields">${input('dividerStart', guide.axis === 'x' ? t("Đầu trên (%)") : t("Đầu trái (%)"), Math.round(pair[0] * 100), rangeNumber(6, 94))}
         ${input('dividerEnd', guide.axis === 'x' ? t("Đầu dưới (%)") : t("Đầu phải (%)"), Math.round(pair[1] * 100), rangeNumber(6, 94))}</div>
         <div class="inspector-actions">${action('straighten', 'layouts', t("Làm thẳng"))}${action('resetDivider', 'undo', t("Theo mẫu"))}${resetPanels}</div>
@@ -998,12 +1042,13 @@ function renderInspector() {
     const resizeHint = edges.some(edge => edge.top) ? t("Kéo mép trên xuống để chừa chỗ cho tag chung.")
       : edges.length ? t("Kéo mép chung để đổi kích thước hai khung.") : '';
     inspector.innerHTML = `<section class="insp-block">
+      ${panelSizeReadout(frames(), [selectedPanel])}
+      <div class="inspector-actions panel-edit-actions">${action('editLayout', 'layouts', t(tool === 'layout' ? "Xong chỉnh khung" : "Chỉnh khung"), tool === 'layout')}${resetPanels}</div>
       ${resizeHint ? `<p class="property-caption">${resizeHint}</p>` : ''}
-      <div class="frame-actions">${action('background', 'image', background ? t("Thay ảnh nền") : t("Tải ảnh nền"))}
+      <div class="frame-actions">${background ? action('cropBackground','fit',t("Dời / cắt ảnh nền")) : ''}
+      ${action('background', 'image', background ? t("Thay nền") : t("Tải ảnh hoặc video nền"))}
       ${action('backgroundLibrary', 'folder', t("Chọn từ thư viện"))}
-      ${action('importVideo', 'video', t("Nhập video"))}
-      ${background ? action('selectBackground', 'sliders', t("Chỉnh ảnh nền"))+action('cropBackground','fit',t("Dời / cắt ảnh nền")) : ''}
-      ${resetPanels}</div>
+      ${action('importVideo', 'video', t("Nhập video"))}</div>
       ${background ? opacityField(background, 'backgroundOpacity') : ''}</section>
       ${fold("Viền & nền khung", `<div class="fields">
         ${input('panelBorderColor', t("Màu viền"), border.borderColor, 'type="color"')}
@@ -1018,15 +1063,15 @@ function renderInspector() {
   }
   const video = isVideoAsset(assetOf(item.asset));
   titleNode.textContent = item.type === 'bubble' ? textLayerLabel(item)
-    : video ? t("Video") : item.background ? t("Ảnh nền") : t("Ảnh");
-  const lockedSize = item.locked ? ' disabled' : '';
-  const sizes = `<p class="property-caption">${t("{0} · Mũi tên: 1 px · Shift: 10 px", item.free ? t("Căn theo trang") : t("Căn theo khung {0}", item.panel + 1))}</p><div class="alignment-controls">${['left','center','right','top','middle','bottom'].map((key,i)=>`<button type="button" class="icon-button outlined" data-align="${key}" title="${[t("Căn trái"),t("Căn giữa ngang"),t("Căn phải"),t("Căn trên"),t("Căn giữa dọc"),t("Căn dưới")][i]}" aria-label="${[t("Căn trái"),t("Căn giữa ngang"),t("Căn phải"),t("Căn trên"),t("Căn giữa dọc"),t("Căn dưới")][i]}" ${item.locked ? 'disabled' : ''}>${icon('align'+key)}</button>`).join('')}</div><div class="fields">${input('x','X (px)',Math.round(item.x),rangeNumber(-1800,1800) + lockedSize)}${input('y','Y (px)',Math.round(item.y),rangeNumber(-2400,2400) + lockedSize)}${item.type === 'image' ? '' : input('w', t("Rộng (px)"), Math.round(item.w), rangeNumber(25, 1800) + lockedSize) + input('h', t("Cao (px)"), Math.round(item.h), rangeNumber(25, 2400) + lockedSize)}</div>`;
+    : video ? t(item.background ? "Video nền" : "Video") : item.background ? t("Ảnh nền") : t("Ảnh");
+  const cropping = tool === 'crop' && item.background;
+  const lockedSize = positionLocked(item) ? ' disabled' : '';
+  const sizes = `<p class="property-caption">${t("{0} · Mũi tên: 1 px · Shift: 10 px", item.free ? t("Căn theo trang") : t("Căn theo khung {0}", item.panel + 1))}</p><div class="alignment-controls">${['left','center','right','top','middle','bottom'].map((key,i)=>`<button type="button" class="icon-button outlined" data-align="${key}" title="${[t("Căn trái"),t("Căn giữa ngang"),t("Căn phải"),t("Căn trên"),t("Căn giữa dọc"),t("Căn dưới")][i]}" aria-label="${[t("Căn trái"),t("Căn giữa ngang"),t("Căn phải"),t("Căn trên"),t("Căn giữa dọc"),t("Căn dưới")][i]}" ${lockedSize}>${icon('align'+key)}</button>`).join('')}</div><div class="fields">${input('x','X (px)',Math.round(item.x),rangeNumber(-1800,1800) + lockedSize)}${input('y','Y (px)',Math.round(item.y),rangeNumber(-2400,2400) + lockedSize)}${item.type === 'image' ? '' : input('w', t("Rộng (px)"), Math.round(item.w), rangeNumber(25, 1800) + lockedSize) + input('h', t("Cao (px)"), Math.round(item.h), rangeNumber(25, 2400) + lockedSize)}</div>`;
   const placement = select('placement', t("Hiển thị"), item.free ? 'page' : 'frame', {page:t("Tự do trên trang"),frame:t("Cắt theo khung")});
   if (item.type === 'bubble') {
     const freeText = item.style === 'text';
-    const availableFonts = fontLabels();
     const textField = field('text', t("Nội dung"), `<textarea FIELD maxlength="1000" rows="3" placeholder="${t(freeText ? "Nhập chữ…" : "Viết lời thoại…")}">${escapeHtml(item.text)}</textarea>`);
-    const fontFields = `<div class="fields">${select('font', 'Font', item.font, {...availableFonts, ...(!availableFonts[item.font] && fonts[item.font] ? {[item.font]: fonts[item.font].name + t(" · Font cũ")} : {})})}${input('fontSize', t("Cỡ chữ"), item.fontSize || 32, rangeNumber(10,160))}</div>`;
+    const fontFields = `<div class="fields font-fields">${select('font', 'Font', item.font, fontLabels(item.font), true)}${input('fontSize', t("Cỡ chữ"), item.fontSize || 32, rangeNumber(10,160))}</div>`;
     const rotation = `<div class="rotation-row">${input('rotation',t("Góc xoay (°)"),Math.round((item.rotation || 0)*10)/10,rangeNumber(-180,180,.1))}${action('rotateLeft','rotate','−15°')}${action('rotateRight','rotate','+15°')}${action('resetRotation','undo','0°')}</div>`;
     const typography = `<div class="fields">${select('align', t("Căn chữ"), item.align || 'center', {left:t("Trái"),center:t("Giữa"),right:t("Phải")})}
       ${input('textPadding',t("Lề chữ (px)"),item.textPadding ?? (freeText ? 0 : 12),rangeNumber(0,100))}${input('lineHeight', t("Giãn dòng"), item.lineHeight ?? 1.18, rangeNumber(.9, 2.5, .01))}</div>
@@ -1052,7 +1097,11 @@ function renderInspector() {
     inspector.innerHTML = `${textField}${fontFields}<div class="font-sample" style="font-family:${escapeHtml((fonts[item.font] || fonts.hand).css)}">${t("Tiếng Việt — Ắ Ề Ỡ Ự · Một ngày mới!")}</div>${isDialogue(item) ? `<div class="inspector-actions">${action('applyDialogueFont','type',t("Áp dụng font cho toàn bộ thoại"))}</div>` : ''}
       <div class="placement-switch" role="group" aria-label="${t("Phạm vi lời thoại")}">${action('speechFree','pages',t("Ra ngoài khung"),Boolean(item.free))}${action('speechClip','panel',t("Cắt trong khung"),!item.free)}</div><p class="property-caption">${t("Tự do: vượt khung · Cắt: chỉ hiện bên trong khung {0}.", item.panel+1)}</p>${rotation}${fold("Căn chữ & kiểu chữ", typography)}${tag ? `<div class="fields">${shapeBorder}${input('fill',t("Màu tag"),item.fill || '#ffffff','type="color"')}${input('color',t("Màu chữ"),item.color || '#142025','type="color"')}${input('outline',t("Màu viền"),item.outline || '#142025','type="color"')}${input('stroke',t("Độ dày viền (px)"),item.stroke ?? 2,rangeNumber(0,24))}${item.style === 'tag' ? input('radius',t("Bo góc tag (px)"),item.radius ?? 12,rangeNumber(0,120)) : ''}</div>` : fold("Bong bóng & màu sắc", appearance)}${fold("Vị trí & kích thước", sizes)}`;
   } else {
-    inspector.innerHTML = `<div class="image-selection-details">
+    const panelNavigation = item.background ? `<div class="crop-navigation">
+      ${action('backToPanel', cropping ? 'check' : 'chevronLeft', cropping ? t("Xong · về khung {0}", item.panel + 1) : t("Về khung {0}", item.panel + 1))}
+      ${cropping ? `<p class="property-caption">${t("Kéo nền trực tiếp hoặc chỉnh rộng và cao. Nhấn Esc để về khung.")}</p>` : action('cropBackground', 'fit', t("Dời / cắt ảnh nền"))}
+    </div>` : '';
+    inspector.innerHTML = `${panelNavigation}<div class="image-selection-details">
       <p class="selection-note">${escapeHtml(assetName(item.asset) || t("Ảnh trên trang"))}</p>
       ${video ? action('toggleVideo', 'video', t(images.get(item.asset)?.image.paused === false ? "Tạm dừng video" : "Phát video")) : ''}
       ${opacityField(item, 'opacity', t(item.background ? "Độ mờ ảnh nền" : "Độ mờ ảnh"))}
@@ -1069,11 +1118,11 @@ function renderInspector() {
       </div>
       </div>
       <div class="frame-actions">${action('cover', 'fit', t("Phủ kín khung"))}${action('contain', 'image', t("Vừa toàn bộ ảnh"))}</div>
-      ${placement}
+      ${cropping ? '' : placement}
       <div class="inspector-actions">
         ${action('flip', 'flip', t("Lật ngang"), Boolean(item.flip))}
         ${action('flipVertical', 'flipVertical', t("Lật dọc"), Boolean(item.flipVertical))}
-        ${action('lock', item.locked ? 'lock' : 'unlock', item.locked ? t("Mở khóa") : t("Khóa vị trí"), Boolean(item.locked))}
+        ${cropping ? '' : action('lock', item.locked ? 'lock' : 'unlock', item.locked ? t("Mở khóa") : t("Khóa vị trí"), Boolean(item.locked))}
       </div>${fold("Vị trí & kích thước", sizes)}`;
   }
   inspector.innerHTML += `<p class="context-tip">${t("Chuột phải để nhân bản, sắp lớp hoặc xóa.")}</p>`;
@@ -1110,6 +1159,7 @@ function choosePage(id) {
   selection = null;
   selectedPanel = 0;
   currentDivider = null;
+  if (tool === 'crop') setTool('select');
 }
 
 function translateRecoveryNotice(note) {
@@ -1180,6 +1230,10 @@ function changeLayout(layout) {
       const previous = before[item.panel] || before[0];
       item.panel = Math.min(item.panel, after.length - 1);
       const next = after[item.panel];
+      if (item.background) {
+        Object.assign(item, refitBackground(item, previous, next));
+        return;
+      }
       const scale = Math.min(next.w / previous.w, next.h / previous.h);
       const relX = (item.x + item.w / 2 - previous.x) / previous.w;
       const relY = (item.y + item.h / 2 - previous.y) / previous.h;
@@ -1372,7 +1426,8 @@ function imagePlacement(asset, image, panel, index, point, background = false) {
     id: uid(), type: 'image', asset, panel: index,
     x: background ? cx - w / 2 : clamp((point?.x ?? cx) - w / 2, panel.x, panel.x + panel.w - w),
     y: background ? cy - h / 2 : clamp((point?.y ?? cy) - h / 2, panel.y, panel.y + panel.h - h),
-    w, h, flip: false, background, opacity: 100, locked: background
+    w, h, flip: false, background, opacity: 100, locked: background,
+    ...(background ? { backgroundFit: 'cover' } : {})
   };
 }
 
@@ -1413,6 +1468,7 @@ function fitImage(mode) {
     const frame = frames()[item.panel] || frames()[0];
     const ratio = (mode === 'cover' ? Math.max : Math.min)(frame.w / image.naturalWidth, frame.h / image.naturalHeight);
     item.free = false;
+    if (item.background) item.backgroundFit = mode;
     item.w = image.naturalWidth * ratio;
     item.h = image.naturalHeight * ratio;
     item.x = frame.x + (frame.w - item.w) / 2;
@@ -1422,7 +1478,7 @@ function fitImage(mode) {
 
 function alignItem(direction) {
   const item = selected();
-  if (!item || item.locked) return;
+  if (!item || positionLocked(item)) return;
   const { width: WIDTH, height: HEIGHT } = pageSize(page());
   const box = item.free ? {x:0,y:0,w:WIDTH,h:HEIGHT} : frames()[item.panel];
   if (!box) return;
@@ -1519,15 +1575,24 @@ const inspectorActions = {
     if (panel) for (const key of borderKeys) delete panel[key];
   }),
   lock: () => change(() => { selected().locked = !selected().locked; }),
-  selectBackground: () => {
+  cropBackground: () => {
     const item = page().items.find(item => item.background && item.panel === selectedPanel && !item.free);
     if (!item) return;
+    pro?.reset();
     selection = item.id;
+    setTool('crop');
+    renderInspector();
+    inspector.querySelector('[data-action="backToPanel"]')?.focus({ preventScroll: true });
+  },
+  backToPanel: () => {
+    const item = selected();
+    if (!item) return;
+    selectedPanel = item.panel;
+    selection = currentDivider = null;
     setTool('select');
     renderInspector();
-    scheduleDraw();
+    inspector.querySelector('[data-action="editLayout"]')?.focus({ preventScroll: true });
   },
-  cropBackground: () => {const item=page().items.find(i=>i.background&&i.panel===selectedPanel&&!i.free);if(!item)return;change(()=>{item.locked=false;selection=item.id;});toast(t("Kéo ảnh để chọn vùng hiển thị; kéo góc để phóng ảnh. Khóa vị trí khi hoàn tất."));},
   importVideo: () => {
     if (importing || switching || exporting || selectedPanel === null) return;
     videoRequest = { projectId: project.id, pageId: activePage, panel: selectedPanel };
@@ -1559,7 +1624,7 @@ const inspectorActions = {
   },
   backgroundLibrary: () => {
     chooseView('assets');
-    toast(t("Bấm ảnh trong thư viện để đặt làm nền khung đang chọn."));
+    toast(t("Bấm ảnh hoặc video trong thư viện để đặt làm nền khung đang chọn."));
     backgroundTarget = selectedPanel ?? 0;
     $('background-banner').hidden = false;
     $('background-banner-text').textContent = t("Chọn ảnh nền cho khung {0}", backgroundTarget + 1);
@@ -1576,21 +1641,25 @@ const inspectorActions = {
     if (!guide) return;
     const pair = dividerValues(page(), guide);
     const middle = (pair[0] + pair[1]) / 2;
-    change(() => { page().dividers = adjustedDivider(page(), guide, pair, [middle, middle]); });
+    change(() => editPanelGeometry(page(), () => {
+      page().dividers = adjustedDivider(page(), guide, pair, [middle, middle]);
+    }));
   },
   resetPanels: () => {
     const current = page();
     if (!current || (!current.dividers && !topSpaceOf(current))) return;
-    change(() => {
+    change(() => editPanelGeometry(current, () => {
       delete current.dividers;
       delete current.topSpace;
-    });
+    }));
   },
   resetDivider: () => {
     const guide = divider();
     if (!guide) return;
     const original = dividerValues({ layout: page().layout }, guide);
-    change(() => { page().dividers = adjustedDivider(page(), guide, dividerValues(page(), guide), original); });
+    change(() => editPanelGeometry(page(), () => {
+      page().dividers = adjustedDivider(page(), guide, dividerValues(page(), guide), original);
+    }));
   },
   showLayouts: () => chooseView('layouts'),
   deleteItem: () => removeItem(),
@@ -1660,7 +1729,7 @@ function changeInspectorValue(control, commit = true) {
   const current = page();
   const item = selected();
   if (key === 'lockAspect') {
-    if (item?.type === 'image' && !item.locked && (item.lockAspect !== false) !== control.checked) {
+    if (item?.type === 'image' && !positionLocked(item) && (item.lockAspect !== false) !== control.checked) {
       change(() => { item.lockAspect = control.checked; });
       inspector.querySelector('[data-field="lockAspect"]')?.focus({ preventScroll: true });
     }
@@ -1714,14 +1783,11 @@ function changeInspectorValue(control, commit = true) {
     }
   } else if (key === 'topSpace') {
     value = adjustedTopSpace(current, value);
-    if (value !== topSpaceOf(current)) update(() => { current.topSpace = value; });
+    if (value !== topSpaceOf(current)) update(() => editPanelGeometry(current, () => { current.topSpace = value; }));
   } else if (key === 'spacing') {
     value = adjustedSpacing(current, value);
     if (spacingOf(current) !== value) {
-      update(() => { current.spacing = value; });
-      const frame = frames()[selectedPanel];
-      const size = inspector.querySelector('[data-frame-size]');
-      if (size && frame) size.textContent = `${Math.round(frame.w)} × ${Math.round(frame.h)}`;
+      update(() => editPanelGeometry(current, () => { current.spacing = value; }));
     }
   } else if (key === 'pageRadius') {
     if ((current.radius ?? 0) !== value) {
@@ -1742,7 +1808,9 @@ function changeInspectorValue(control, commit = true) {
       next[index] = value / 100;
       const offsets = adjustedDivider(current, guide, prior, next);
       value = Math.round(offsets[guide.key][index] * 100);
-      if (offsets[guide.key][index] !== prior[index]) update(() => { current.dividers = offsets; });
+      if (offsets[guide.key][index] !== prior[index]) {
+        update(() => editPanelGeometry(current, () => { current.dividers = offsets; }));
+      }
     }
   } else if (item) {
     if (key === 'dialogueBorder' && (value === 'hand-drawn' || (value === 'dashed' && bubbleStyles[item.style]?.tag)) && item.stroke === 0) {
@@ -1752,7 +1820,7 @@ function changeInspectorValue(control, commit = true) {
       syncPixelSlider(width);
       return;
     }
-    if (item.locked && ['x','y','w','h','rotation'].includes(key)) return;
+    if (positionLocked(item) && ['x','y','w','h','rotation'].includes(key)) return;
     if (numeric && (key === 'w' || key === 'h') && item.type === 'image' && item.lockAspect !== false) {
       const other = key === 'w' ? 'h' : 'w';
       const ratio = item[other] / item[key];
@@ -1817,8 +1885,15 @@ function findItem(x, y, index, includeLockedGroups = false) {
     || page().items.findLast(item => !item.free && item.background && item.panel === index && hit(item));
 }
 
+function dragItemAt(x, y, index) {
+  if (tool !== 'crop') return findItem(x, y, index);
+  const background = selected();
+  return background && !background.hidden && background.panel === index && includesPoint(background, x, y)
+    ? background : null;
+}
+
 function onHandle(item, x, y) {
-  if (!item || item.locked || item.hidden) return null;
+  if (!item || positionLocked(item) || item.hidden) return null;
   const point = localPoint(item, x, y);
   const sideX = point.x < item.x + item.w / 2 ? -1 : 1;
   const sideY = point.y < item.y + item.h / 2 ? -1 : 1;
@@ -1834,7 +1909,7 @@ function resizeCursor(item, [sideX, sideY]) {
 }
 
 function onRotationHandle(item,x,y) {
-  if (!item || item.locked || item.hidden) return false;
+  if (!item || tool === 'crop' || item.locked || item.hidden) return false;
   ({x,y}=localPoint(item,x,y));
   return Math.hypot(x-item.x-item.w/2,y-item.y+28/zoom)<=10/zoom;
 }
@@ -1846,7 +1921,7 @@ function setTool(name) {
     $(`${key}-tool`).classList.toggle('active', key === tool);
     $(`${key}-tool`).setAttribute('aria-pressed', key === tool);
   }
-  $('canvas-hint-text').textContent = tool === 'layout'
+  $('canvas-hint-text').textContent = tool === 'crop' ? t("Chỉnh ảnh nền · Esc để về khung") : tool === 'layout'
     ? t("Kéo giữa để dời · Kéo đầu để tạo độ xéo · G để hoàn tất") : tool === 'hand' ? t("Kéo để di chuyển vùng nhìn · V để trở lại chỉnh sửa") : t("Cuộn ngang để xem trang · Giữ Space + kéo để di chuyển");
   if (canvas) canvas.style.cursor = 'default';
   scheduleDraw();
@@ -1948,6 +2023,7 @@ stage.addEventListener('pointerdown', (event) => {
       pointer = {
         mode: 'divider', id: event.pointerId, x, y, previous,
         guide: hit.guide, handle: hit.handle,
+        beforePanels: frames(), dimensionPanels: panelsOnGuide(page(), hit.guide.key),
         baseline: hit.guide.top ? topSpaceOf(page()) : dividerValues(page(), hit.guide),
         moved: false
       };
@@ -1966,7 +2042,8 @@ stage.addEventListener('pointerdown', (event) => {
   const current = selected();
   const rotating = onRotationHandle(current,x,y);
   const resizing = !rotating && onHandle(current, x, y);
-  const item = resizing || rotating ? current : findItem(x, y, index);
+  const item = resizing || rotating ? current : dragItemAt(x, y, index);
+  if (tool === 'crop' && !item) return;
   const previous = item ? captureGesture() : null;
   const nextPanel = item?.panel ?? (index < 0 ? null : index);
   const selectionChanged = selection !== (item?.id ?? null) || selectedPanel !== nextPanel;
@@ -1998,7 +2075,7 @@ stage.addEventListener('pointermove', event => {
     const item = selected();
     const corner = onHandle(item, x, y);
     canvas.style.cursor = onRotationHandle(item, x, y) ? 'grab' : corner ? resizeCursor(item, corner)
-      : findItem(x, y, panelAt(x, y)) ? 'move' : 'default';
+      : dragItemAt(x, y, panelAt(x, y)) ? 'move' : 'default';
   }
 });
 
@@ -2117,7 +2194,7 @@ function applyPendingDrag() {
     return;
   }
   if (pointer.mode === 'divider') {
-    const { guide, handle, baseline } = pointer;
+    const { guide, handle, baseline, beforePanels, previous } = pointer;
     if (guide.top) {
       page().topSpace = adjustedTopSpace(page(), baseline + dy, baseline);
       const control = inspector.querySelector('[data-field="topSpace"]');
@@ -2125,6 +2202,7 @@ function applyPendingDrag() {
         control.defaultValue = control.value = page().topSpace;
         syncPixelSlider(control);
       }
+      refreshPanelSizes(resizePanelBackgrounds(page(), beforePanels, previous.pageState.items));
       return;
     }
     const horizontal = guide.axis === 'x';
@@ -2141,12 +2219,19 @@ function applyPendingDrag() {
     const values = page().dividers[guide.key];
     const start = inspector.querySelector('[data-field="dividerStart"]');
     const end = inspector.querySelector('[data-field="dividerEnd"]');
-    if (start) start.value = Math.round(values[0] * 100);
-    if (end) end.value = Math.round(values[1] * 100);
+    if (start) {
+      start.defaultValue = start.value = Math.round(values[0] * 100);
+      syncPixelSlider(start);
+    }
+    if (end) {
+      end.defaultValue = end.value = Math.round(values[1] * 100);
+      syncPixelSlider(end);
+    }
+    refreshPanelSizes(resizePanelBackgrounds(page(), beforePanels, previous.pageState.items));
     return;
   }
   const item = pointer.item;
-  if (item.locked) return;
+  if (positionLocked(item)) return;
   const base = pointer.base;
   if (pointer.mode === 'rotate') {
     const cx=base.x+base.w/2,cy=base.y+base.h/2;
@@ -2459,7 +2544,13 @@ for (const id of ['bubble-list','tag-list']) $(id).addEventListener('click', (ev
 });
 
 document.addEventListener('keydown', (event) => {
-  if (!$('home').hidden || !page() || pointer || document.querySelector('dialog[open]') || event.target.closest('input, textarea, select, [contenteditable]')) return;
+  if (!$('home').hidden || !page() || pointer || document.querySelector('dialog[open]')) return;
+  if (event.key === 'Escape' && tool === 'crop') {
+    event.preventDefault();
+    inspectorActions.backToPanel();
+    return;
+  }
+  if (event.target.closest('input, textarea, select, [contenteditable]')) return;
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
     event.preventDefault();
     if (event.shiftKey) restore(future, past);
@@ -2470,7 +2561,7 @@ document.addEventListener('keydown', (event) => {
   if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(event.key) && event.target === canvas && selected()) {
     event.preventDefault();
     const item = selected();
-    if (item.locked || item.hidden) return;
+    if (positionLocked(item) || item.hidden) return;
     const step = event.shiftKey ? 10 : 1;
     updateInspector(() => {
       item.x += event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0;
@@ -3037,7 +3128,7 @@ function renderProjectSettings(form, model) {
       ${select('repeatCorner', t("Vị trí"), repeat.corner || 'bottom-right', repeatCorners())}
       <input type="hidden" data-field="repeatX" value="${escapeHtml(repeat.position?.x ?? 1)}">
       <input type="hidden" data-field="repeatY" value="${escapeHtml(repeat.position?.y ?? 1)}">
-      <div class="fields">${select('repeatFont', 'Font', repeat.font || 'hand', fontLabels())}
+      <div class="fields font-fields">${select('repeatFont', 'Font', repeat.font || 'hand', fontLabels(repeat.font), true)}
         ${input('repeatSize', t("Cỡ chữ"), repeat.fontSize ?? 32, rangeNumber(10,160))}</div>
       <div class="fields">
         ${input('repeatColor', t("Màu chữ"), repeat.color || '#142025', 'type="color"')}
@@ -3191,8 +3282,10 @@ function setupProjectPreview(form, source) {
 
 function applyFrameDefaults(model, defaults) {
   const spacing = defaults.spacing === undefined ? undefined : adjustedSpacing(model, defaults.spacing);
+  const before = spacing === undefined ? null : geometry(model).panels;
   Object.assign(model, defaults);
   if (spacing !== undefined) model.spacing = spacing;
+  if (before) resizePanelBackgrounds(model, before);
   for (const panel of model.panels || []) {
     if (!panel) continue;
     for (const key of [...borderKeys, 'radius']) delete panel[key];
@@ -3549,6 +3642,23 @@ function setExportDestination(label, path) {
   $('export-path').textContent = path;
 }
 
+function exportRangeHasVideo(indexes) {
+  const videos = new Set(project.assets.filter(isVideoAsset).map(asset => asset.id));
+  return videos.size > 0 && indexes.some(index => project.pages[index].items
+    .some(item => !item.hidden && videos.has(item.asset)));
+}
+
+function updateVideoExportOption(available) {
+  const format = $('export-format');
+  const option = format.querySelector('[value="mp4"]');
+  if (available && !option) format.add(new Option(t("MP4 từng trang"), 'mp4'));
+  else if (available) option.textContent = t("MP4 từng trang");
+  else if (option) {
+    if (format.value === 'mp4') format.value = 'png';
+    option.remove();
+  }
+}
+
 function updateExportInfo() {
   if (!project || exporting) return;
   clearExportResult();
@@ -3558,8 +3668,13 @@ function updateExportInfo() {
     const range = $('export-pages').value;
     const indexes = selectedPageIndexes(range, project.pages.length);
     const scale = Number($('export-scale').value);
-    $('export-video-hint').hidden = !indexes.some(index => project.pages[index].items
-      .some(item => !item.hidden && isVideoAsset(assetOf(item.asset))));
+    const hasVideo = exportRangeHasVideo(indexes);
+    updateVideoExportOption(hasVideo);
+    const videoExport = $('export-format').value === 'mp4';
+    $('export-video-hint').hidden = !hasVideo;
+    $('export-video-hint').textContent = t(videoExport
+      ? "Mỗi trang là một MP4 không tiếng. Trang tĩnh dài 2 giây. Giữ thẻ này mở khi xuất."
+      : "Video sẽ xuất dưới dạng khung hình đầu tiên.");
     const dimensions = new Set(indexes.map(index => {
       const size = pageSize(project.pages[index]);
       return `${size.width * scale} × ${size.height * scale}`;
@@ -3568,6 +3683,7 @@ function updateExportInfo() {
     $('export-info').textContent = !range.trim() ? t("Tất cả trang ({0}) · {1}", indexes.length, summary)
       : indexes.length === 1 ? t("1 trang · {0}", summary) : t("{0} trang · {1}", indexes.length, summary);
   } catch (error) {
+    updateVideoExportOption(false);
     $('export-info').textContent = error.message;
   }
 }
@@ -3605,6 +3721,74 @@ function png(canvas) {
   });
 }
 
+function videoExportType() {
+  const types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp8', 'video/webm'];
+  return types.find(type => globalThis.MediaRecorder?.isTypeSupported(type) && HTMLCanvasElement.prototype.captureStream);
+}
+
+async function recordPageVideo(canvas, drawFrame, videos, mimeType) {
+  if (document.hidden) throw Error(t("Giữ thẻ Comic Studio mở để xuất MP4."));
+  const duration = videos.length ? Math.max(...videos.map(video => video.duration)) : 2;
+  if (!Number.isFinite(duration) || duration <= 0) throw Error(t("Không đọc được thời lượng video."));
+  const stream = canvas.captureStream(30);
+  let recorder;
+  let frame;
+  let timeout;
+  let visibilityChanged;
+  const tracks = stream.getTracks();
+  let bytes = 0;
+  try {
+    recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5_000_000 });
+    return await new Promise((resolve, reject) => {
+      const chunks = [];
+      recorder.ondataavailable = ({ data }) => {
+        if (!data.size) return;
+        bytes += data.size;
+        if (bytes > videoLimit) reject(Error(t("Video xuất vượt 100 MB. Hãy dùng đoạn video ngắn hơn.")));
+        else chunks.push(data);
+      };
+      recorder.onerror = () => reject(Error(t("Không thể ghi video trang.")));
+      recorder.onstop = () => chunks.length ? resolve(new Blob(chunks, { type: recorder.mimeType }))
+        : reject(Error(t("Không thể ghi video trang.")));
+      visibilityChanged = () => {
+        if (document.hidden) reject(Error(t("Giữ thẻ Comic Studio mở để xuất MP4.")));
+      };
+      document.addEventListener('visibilitychange', visibilityChanged);
+      timeout = setTimeout(() => reject(Error(t("Video xuất bị gián đoạn."))), (duration + 15) * 1000);
+      drawFrame();
+      recorder.start(1000);
+      for (const video of videos) {
+        video.loop = false;
+        void video.play().catch(reject);
+      }
+      const start = performance.now();
+      let paintedAt = start;
+      const paint = now => {
+        try {
+          if (now - paintedAt >= 32) {
+            drawFrame();
+            paintedAt = now;
+          }
+          const done = videos.length ? videos.every(video => video.ended) && now - start >= 100
+            : now - start >= duration * 1000;
+          if (done) recorder.stop();
+          else frame = requestAnimationFrame(paint);
+        } catch (error) {
+          reject(error);
+        }
+      };
+      frame = requestAnimationFrame(paint);
+    });
+  } finally {
+    cancelAnimationFrame(frame);
+    clearTimeout(timeout);
+    document.removeEventListener('visibilitychange', visibilityChanged);
+    if (recorder?.state === 'recording') recorder.stop();
+    for (const track of tracks) track.stop();
+    for (const video of videos) video.pause();
+  }
+}
+
 async function exportPages() {
   if (exporting || !project) return;
   exporting = true;
@@ -3620,14 +3804,18 @@ async function exportPages() {
   try {
     await flushSave();
     const indexes=selectedPageIndexes($('export-pages').value,project.pages.length);
+    updateVideoExportOption(exportRangeHasVideo(indexes));
     const scale=Number($('export-scale').value),format=$('export-format').value;
+    const videoExport = format === 'mp4';
+    const mimeType = videoExport ? videoExportType() : null;
+    if (videoExport && !mimeType) throw Error(t("Trình duyệt này không hỗ trợ ghi video từ trang."));
     const pages = structuredClone(indexes.map(i=>project.pages[i]));
     const repeatedText = structuredClone(project.meta?.repeatedText);
     const documents=[];let documentBytes=0;
     const count = pages.length;
     const sourceAssets = new Map(project.assets.map(asset => [asset.id, asset]));
     await document.fonts.ready;
-    const { token } = await api(path, { method: 'POST', json: { count } });
+    const { token } = await api(path, { method: 'POST', json: { count, format, transcode: mimeType?.startsWith('video/webm') } });
     jobPath = `${path}/${token}`;
     const output = document.createElement('canvas');
     const outputCtx = output.getContext('2d');
@@ -3652,21 +3840,31 @@ async function exportPages() {
           originals.set(id, image);
           await image.ready;
         }
-        drawPage(outputCtx, entry, id => originals.get(id)?.image, { repeatedText });
+        const drawFrame = () => drawPage(outputCtx, entry, id => originals.get(id)?.image, { repeatedText });
+        if (videoExport) {
+          const videos = [...originals.values()].map(({ image }) => image).filter(image => image instanceof HTMLVideoElement);
+          const blob = await recordPageVideo(output, drawFrame, videos, mimeType);
+          await api(`${jobPath}/${index + 1}`, { method: 'PUT', body: blob });
+        } else drawFrame();
       } finally {
         for (const { image } of originals.values()) releaseMedia(image);
+      }
+      if (videoExport) {
+        progress.value = index + 1;
+        continue;
       }
       const blob=await png(output);
       await api(`${jobPath}/${index + 1}`, { method: 'PUT', body: blob });
       if(format!=='png'){const source=format==='pdf'?await new Promise(resolve=>output.toBlob(resolve,'image/jpeg',.94)):blob;if(!source)throw Error(t("Không tạo được ảnh xuất."));const data=new Uint8Array(await source.arrayBuffer());documentBytes+=data.length;if(documentBytes>200*1024*1024)throw Error(t("Tài liệu quá lớn. Chia nhỏ phạm vi trang hoặc giảm độ phân giải."));documents.push({name:`trang-${String(index+1).padStart(3,'0')}.png`,data,width:output.width,height:output.height});}
       progress.value = index + 1;
     }
-    if(format!=='png')await api(`${jobPath}/document/truyen.${format}`,{method:'PUT',body:format==='pdf'?rasterPdf(documents):zipStore(documents)});
+    if(format==='pdf'||format==='cbz')await api(`${jobPath}/document/truyen.${format}`,{method:'PUT',body:format==='pdf'?rasterPdf(documents):zipStore(documents)});
     const result = await api(jobPath, { method: 'POST' });
     jobPath = null;
     completed = true;
     const documentSuffix = format === 'png' ? '' : t(" và tệp {0}", format.toUpperCase());
-    const message = result.count === 1 ? t("Đã xuất 1 trang PNG{0}.", documentSuffix) : t("Đã xuất {0} trang PNG{1}.", result.count, documentSuffix);
+    const message = videoExport ? t("Đã xuất {0} tệp MP4.", result.count)
+      : result.count === 1 ? t("Đã xuất 1 trang PNG{0}.", documentSuffix) : t("Đã xuất {0} trang PNG{1}.", result.count, documentSuffix);
     $('export-info').textContent = '';
     setExportDestination("Đã xuất vào", result.folder);
     $('export-finder').hidden = !canOpenFolder || !result.finder;
@@ -3999,11 +4197,15 @@ inspector.addEventListener('toggle', event => {
   }
 }, true);
 
-$('panel-video-file').addEventListener('change', async ({ target }) => {
+$('panel-video-file').addEventListener('change', ({ target }) => {
   const request = videoRequest;
   const file = target.files[0];
   target.value = '';
   videoRequest = null;
+  void importPanelVideo(file, request);
+});
+
+async function importPanelVideo(file, request, background = false) {
   if (!file || !request || !project || importing || switching || exporting) return;
   const extension = /\.(mp4|webm)$/i.exec(file.name)?.[1].toLowerCase();
   if (!extension || file.size > videoLimit) {
@@ -4027,21 +4229,22 @@ $('panel-video-file').addEventListener('change', async ({ target }) => {
     change(() => {
       project.assets.push({ id, key, character: t("Video của comic"), state, kind: 'video' });
       if (!panel) return;
-      const item = imagePlacement(id, dimensions, panel, request.panel);
+      const item = imagePlacement(id, dimensions, panel, request.panel, undefined, background);
+      if (background) targetPage.items = targetPage.items.filter(other => !other.background || other.panel !== request.panel);
       if (targetPage.id === activePage) place(item);
       else targetPage.items.push(item);
     });
     renderAssets();
     await flushSave();
     if (panel && targetPage.id === activePage) setPanel('properties', true);
-    toast(t(panel ? "Đã đặt video vào khung." : "Đã lưu video vào thư viện comic."));
+    toast(t(!panel ? "Đã lưu video vào thư viện comic." : background ? "Đã đặt video làm nền khung." : "Đã đặt video vào khung."));
   } catch (error) {
     toast(error.message);
   } finally {
     importing = false;
     URL.revokeObjectURL(url);
   }
-});
+}
 
 $('background-file').addEventListener('change', async event => {
   const file = event.target.files[0];
@@ -4049,6 +4252,10 @@ $('background-file').addEventListener('change', async event => {
   event.target.value = '';
   backgroundRequest = null;
   if (!file || !request) return;
+  if (/\.(mp4|webm)$/i.test(file.name)) {
+    await importPanelVideo(file, request, true);
+    return;
+  }
   const entry = fileEntry(file);
   if (!entry || file.size > 24 * 1024 * 1024 || !(await checkImage(file))) {
     toast(t("Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG hợp lệ, tối đa 24 MB."));

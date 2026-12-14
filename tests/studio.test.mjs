@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {selectedPageIndexes,zipStore,rasterPdf} from '../public/exports.js';
-import {adjustedTopSpace,splitCells,geometry,pageSize,resizePage,resizeCorners,resizeFromCorner} from '../public/geometry.js';
+import {adjustedTopSpace,splitCells,geometry,pageSize,refitBackground,resizePage,resizeCorners,resizeFromCorner} from '../public/geometry.js';
 import {currentLanguage, relativeTime, setLanguage, t} from '../public/i18n.js';
 
 test('extra top space shortens the top row without moving the internal dividers', () => {
@@ -15,6 +15,20 @@ test('extra top space shortens the top row without moving the internal dividers'
   assert.deepEqual(after.guides, before.guides);
   page.topSpace = adjustedTopSpace(page, 1200);
   assert.ok(geometry(page).panels[0].h >= 42);
+});
+
+test('resizing a panel refits its background and preserves a manual crop', () => {
+  const from = { x: 24, y: 24, w: 800, h: 800 };
+  const to = { ...from, y: 424, h: 400 };
+  const background = { x: -366, y: 24, w: 1600, h: 800, backgroundFit: 'cover' };
+  const resized = refitBackground(background, from, to);
+  assert.deepEqual(resized, { x: 29, y: 424, w: 800, h: 400, backgroundFit: 'cover' });
+  assert.deepEqual(refitBackground(resized, to, from), background);
+
+  const legacyContained = { x: 24, y: 224, w: 800, h: 400 };
+  assert.deepEqual(refitBackground(legacyContained, from, to), {
+    x: 24, y: 424, w: 800, h: 400, backgroundFit: 'contain'
+  });
 });
 
 test('switching locale updates editor labels without changing model identifiers', () => {
