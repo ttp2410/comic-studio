@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {selectedPageIndexes,zipStore,rasterPdf} from '../public/exports.js';
+import {selectedPageIndexes,zipStore,rasterPdf,pdfPageLayout,videoClipRange} from '../public/exports.js';
 import {adjustedTopSpace,splitCells,geometry,pageSize,refitBackground,resizePage,resizeCorners,resizeFromCorner} from '../public/geometry.js';
 import {currentLanguage, relativeTime, setLanguage, t} from '../public/i18n.js';
 
@@ -262,4 +262,26 @@ test('PDF preserves each page aspect ratio in a mixed-size export', async () => 
   assert.match(pdf, /\/MediaBox \[0 0 405 720\]/);
   assert.match(pdf, /\/MediaBox \[0 0 720 720\]/);
   assert.match(pdf, /q 405 0 0 720 0 0 cm/);
+});
+
+test('print PDFs encode the trim and bleed sizes and keep fitted artwork in the safe area', async () => {
+  const image = { width: 900, height: 1200, data: new Uint8Array([255, 216, 255, 217]) };
+  const paper = { width: 210, height: 297, bleed: 3, safe: 5, fill: false };
+  const portrait = pdfPageLayout(image, paper);
+  const landscape = pdfPageLayout({ ...image, width: 1200, height: 900 }, paper);
+  assert.equal(portrait.width, landscape.height);
+  assert.equal(portrait.height, landscape.width);
+  assert.ok(portrait.art[2] >= (paper.bleed + paper.safe) * 72 / 25.4 - .001);
+  assert.ok(portrait.art[3] >= (paper.bleed + paper.safe) * 72 / 25.4 - .001);
+  const fill = pdfPageLayout(image, { ...paper, fill: true });
+  assert.ok(fill.art[2] <= 0 && fill.art[3] <= 0);
+  const pdf = await rasterPdf([image], paper).text();
+  assert.match(pdf, /\/TrimBox \[8\.504 8\.504 603\.78 850\.394\]/);
+  assert.match(pdf, /\/BleedBox \[0 0 612\.283 858\.898\]/);
+});
+
+test('video trim ranges stay within source duration', () => {
+  assert.deepEqual(videoClipRange({}, 4), { start: 0, end: 4 });
+  assert.deepEqual(videoClipRange({ videoStart: .5, videoEnd: 1.25 }, 4), { start: .5, end: 1.25 });
+  assert.deepEqual(videoClipRange({ videoStart: 8, videoEnd: 9 }, 4), { start: 3.95, end: 4 });
 });

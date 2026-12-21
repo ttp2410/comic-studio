@@ -193,6 +193,35 @@
           </select>
         </label>
       </div>
+      <fieldset id="export-print" class="export-print project-setting" hidden>
+        <legend>Thiết lập bản in</legend>
+        <label class="field">Khổ giấy
+          <select id="print-paper">
+            <option value="screen">Theo tỷ lệ trang</option>
+            <option value="a4">A4 · 210 × 297 mm</option>
+            <option value="a5">A5 · 148 × 210 mm</option>
+            <option value="letter">Letter · 215.9 × 279.4 mm</option>
+            <option value="custom">Tùy chỉnh</option>
+          </select>
+        </label>
+        <div id="print-settings" hidden>
+          <div id="print-custom" class="fields" hidden>
+            <label class="field">Rộng giấy (mm)<input id="print-width" type="number" min="30" max="1000" step="0.1" value="210"></label>
+            <label class="field">Cao giấy (mm)<input id="print-height" type="number" min="30" max="1000" step="0.1" value="297"></label>
+          </div>
+          <div class="fields">
+            <label class="field">Lề tràn (mm)<input id="print-bleed" type="number" min="0" max="20" step="0.1" value="3"></label>
+            <label class="field" id="print-safe-field">Lề an toàn (mm)<input id="print-safe" type="number" min="0" max="40" step="0.1" value="5"></label>
+          </div>
+          <label class="field">Đặt nội dung
+            <select id="print-placement">
+              <option value="safe">Vừa vùng an toàn</option>
+              <option value="fill">Phủ hết lề tràn</option>
+            </select>
+          </label>
+          <p class="property-caption" id="print-hint"></p>
+        </div>
+      </fieldset>
       <p id="export-info"></p><p id="export-video-hint" class="muted" hidden>Video sẽ xuất dưới dạng khung hình đầu tiên.</p><progress id="export-progress" hidden></progress>
       <section class="export-destination" id="export-destination" hidden>
         <strong id="export-destination-label">Lưu trong</strong>
@@ -204,6 +233,13 @@
       </div>
     </form>
     <div id="export-toast" class="toast" role="status" hidden></div>
+  </dialog>
+  <dialog id="layer-name-dialog" class="dialog" aria-labelledby="layer-name-title">
+    <form id="layer-name-form" class="project-form">
+      <div class="dialog-head"><h2 id="layer-name-title">Đổi tên lớp</h2><button type="button" class="icon-button" data-close="layer-name-dialog" aria-label="Đóng"><span data-icon="close"></span></button></div>
+      <label for="layer-name">Tên lớp</label><input id="layer-name" maxlength="80" autofocus>
+      <div class="dialog-actions"><button type="submit" class="button primary">Lưu tên</button></div>
+    </form>
   </dialog>
   <dialog id="page-size-dialog" class="dialog" aria-labelledby="page-size-title">
     <form id="page-size-form" class="project-form">

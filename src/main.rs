@@ -186,6 +186,8 @@ struct ExportJob {
     project: Uuid,
     count: usize,
     video: bool,
+    join_video: bool,
+    video_input_webm: bool,
     transcode: Option<PathBuf>,
     written: HashSet<usize>,
     staging: String,
@@ -1535,7 +1537,7 @@ async fn remove_empty_export_dir(path: &Path) {
 }
 
 fn valid_export_filename(name: &str) -> bool {
-    matches!(name, "truyen.pdf" | "truyen.cbz")
+    matches!(name, "truyen.pdf" | "truyen.cbz" | "truyen.mp4")
         || name
             .strip_prefix("trang-")
             .and_then(|number| {
@@ -1635,12 +1637,16 @@ async fn begin_export(studio: &Studio, id: Uuid, path: &Path, body: Body) -> Res
         .filter(|n| (1..=200).contains(n))
         .ok_or_else(|| Failure::bad("Số trang xuất không hợp lệ."))? as usize;
     let token = Uuid::new_v4();
-    let video = input["format"] == "mp4";
-    let transcode = if video && input["transcode"] == true {
-        Some(
-            preview_tool("ffmpeg")
-                .ok_or_else(|| Failure::bad("Cần FFmpeg để xuất MP4 trên trình duyệt này."))?,
-        )
+    let join_video = input["format"] == "mp4-joined";
+    let video = join_video || input["format"] == "mp4";
+    let video_input_webm = input["transcode"] == true;
+    let transcode = if video && (video_input_webm || join_video) {
+        let message = if join_video {
+            "Cần FFmpeg để ghép các trang thành MP4."
+        } else {
+            "Cần FFmpeg để xuất MP4 trên trình duyệt này."
+        };
+        Some(preview_tool("ffmpeg").ok_or_else(|| Failure::bad(message))?)
     } else {
         None
     };
@@ -1649,6 +1655,8 @@ async fn begin_export(studio: &Studio, id: Uuid, path: &Path, body: Body) -> Res
         project: id,
         count,
         video,
+        join_video,
+        video_input_webm,
         transcode,
         written: HashSet::new(),
         staging: format!(".export-{token}"),
@@ -1668,7 +1676,12 @@ async fn begin_export(studio: &Studio, id: Uuid, path: &Path, body: Body) -> Res
             "Máy chủ đang cập nhật. Thử lại sau giây lát.".into(),
         ));
     }
-    fs::create_dir(path.join(&job.staging)).await?;
+    let staging = path.join(&job.staging);
+    if join_video {
+        fs::create_dir_all(staging.join("parts")).await?;
+    } else {
+        fs::create_dir(staging).await?;
+    }
     let catalog = studio.catalog.read().await;
     jobs.retain(|_, entry| {
         if let Ok(entry) = entry.try_lock() {
@@ -1688,11 +1701,16 @@ async fn begin_export(studio: &Studio, id: Uuid, path: &Path, body: Body) -> Res
     Ok(created(json!({"token":token})))
 }
 
-async fn store_export_video(file: PathBuf, body: Body, ffmpeg: Option<&Path>) -> Result<()> {
+async fn store_export_video(
+    file: PathBuf,
+    body: Body,
+    ffmpeg: Option<&Path>,
+    webm: bool,
+) -> Result<()> {
     let Some(ffmpeg) = ffmpeg else {
         return store_video(&file, body).await;
     };
-    let source = file.with_extension("webm");
+    let source = file.with_extension("recording");
     store_video(&source, body).await?;
     let input = source.clone();
     let output = file.clone();
@@ -1707,20 +1725,31 @@ async fn store_export_video(file: PathBuf, body: Body, ffmpeg: Option<&Path>) ->
                 "-protocol_whitelist",
                 "file",
                 "-f",
-                "matroska",
+                if webm { "matroska" } else { "mov" },
                 "-i",
             ])
             .arg(input)
             .args([
                 "-map",
                 "0:v:0",
-                "-an",
+                "-map",
+                "0:a:0?",
+                "-r",
+                "30",
                 "-c:v",
                 "libx264",
                 "-preset",
                 "fast",
                 "-pix_fmt",
                 "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "160k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
                 "-movflags",
                 "+faststart",
             ])
@@ -1737,6 +1766,49 @@ async fn store_export_video(file: PathBuf, body: Body, ffmpeg: Option<&Path>) ->
     } else {
         let _ = fs::remove_file(file).await;
         Err(Failure::bad("FFmpeg không tạo được tệp MP4."))
+    }
+}
+
+async fn combine_export_video(staging: &Path, count: usize, ffmpeg: &Path) -> Result<()> {
+    let parts = staging.join("parts");
+    let list: String = (1..=count)
+        .map(|index| format!("file trang-{index:03}.mp4\n"))
+        .collect();
+    fs::write(parts.join("pages.ffconcat"), list).await?;
+    let command = ffmpeg.to_owned();
+    let encoded = tokio::task::spawn_blocking(move || {
+        Command::new(command)
+            .current_dir(parts)
+            .args([
+                "-nostdin",
+                "-loglevel",
+                "error",
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "concat",
+                "-safe",
+                "1",
+                "-i",
+                "pages.ffconcat",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                "../truyen.mp4",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    })
+    .await;
+    if matches!(encoded, Ok(Ok(status)) if status.success()) {
+        Ok(())
+    } else {
+        let _ = fs::remove_file(staging.join("truyen.mp4")).await;
+        Err(Failure::bad("Không thể ghép các trang thành MP4."))
     }
 }
 
@@ -1781,8 +1853,14 @@ async fn export_request(
                 return Err(Failure::conflict("Trang này đã được gửi."));
             }
             if job.video {
-                let file = staging.join(format!("trang-{index:03}.mp4"));
-                store_export_video(file, body, job.transcode.as_deref()).await?;
+                let directory = if job.join_video {
+                    staging.join("parts")
+                } else {
+                    staging.clone()
+                };
+                let file = directory.join(format!("trang-{index:03}.mp4"));
+                store_export_video(file, body, job.transcode.as_deref(), job.video_input_webm)
+                    .await?;
             } else {
                 let bytes = read_body(body, IMAGE_LIMIT).await?;
                 if !bytes.starts_with(PNG) {
@@ -1796,6 +1874,11 @@ async fn export_request(
         (Method::POST, []) => {
             if job.written.len() != job.count {
                 return Err(Failure::conflict("Chưa ghi đủ trang."));
+            }
+            if job.join_video
+                && let Some(ffmpeg) = &job.transcode
+            {
+                combine_export_video(&staging, job.count, ffmpeg).await?;
             }
             let output = project_path.join("exports");
             let files = publish_exports(&staging, &output, &job.prefix).await?;

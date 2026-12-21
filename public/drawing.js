@@ -339,7 +339,7 @@ function drawItem(ctx, item, getImage) {
   ctx.globalAlpha = clamp((item.opacity ?? 100) / 100, 0, 1);
   if (item.type === 'bubble') drawBubble(ctx, item);
   else {
-    const image = getImage(item.asset);
+    const image = getImage(item.asset, item);
     if (image && ((image.complete && image.naturalWidth) || (image.readyState >= 2 && image.videoWidth))) {
       ctx.translate(item.x + (item.flip ? item.w : 0), item.y + (item.flipVertical ? item.h : 0));
       ctx.scale(item.flip ? -1 : 1, item.flipVertical ? -1 : 1);

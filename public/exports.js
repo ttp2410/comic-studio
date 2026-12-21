@@ -11,19 +11,46 @@ export function zipStore(files) {
   const size=central.reduce((n,b)=>n+b.length,0),end=new Uint8Array(22),v=new DataView(end.buffer);v.setUint32(0,0x06054b50,true);v.setUint16(8,files.length,true);v.setUint16(10,files.length,true);v.setUint32(12,size,true);v.setUint32(16,offset,true);
   return new Blob([...local,...central,end],{type:'application/zip'});
 }
-export function rasterPdf(images) {
+export function videoClipRange(item, duration) {
+  const start = Math.min(Math.max(0, Number(item.videoStart) || 0), Math.max(0, duration - .05));
+  const end = Math.min(duration, Math.max(start + .05, Number(item.videoEnd) || duration));
+  return { start, end };
+}
+
+export function pdfPageLayout(image, print) {
+  if (!print) {
+    const scale = 720 / Math.max(image.width, image.height);
+    const width = image.width * scale, height = image.height * scale;
+    return { width, height, art: [width, height, 0, 0] };
+  }
+  const points = 72 / 25.4;
+  const landscape = print.followOrientation !== false && image.width > image.height;
+  const trimWidth = (landscape ? print.height : print.width) * points;
+  const trimHeight = (landscape ? print.width : print.height) * points;
+  const bleed = print.bleed * points;
+  const margin = print.safe * points;
+  const width = trimWidth + 2 * bleed, height = trimHeight + 2 * bleed;
+  const fit = print.fill ? Math.max(width / image.width, height / image.height)
+    : Math.min((trimWidth - 2 * margin) / image.width, (trimHeight - 2 * margin) / image.height);
+  const artWidth = image.width * fit, artHeight = image.height * fit;
+  return { width, height, trim: [bleed, bleed, width - bleed, height - bleed],
+    art: [artWidth, artHeight, (width - artWidth) / 2, (height - artHeight) / 2] };
+}
+
+export function rasterPdf(images, print) {
   const parts=[enc.encode('%PDF-1.4\n')],offsets=[0];let length=parts[0].length;
   const add=x=>{const b=typeof x==='string'?enc.encode(x):x;parts.push(b);length+=b.length;};
   const obj=(id,body,data)=>{offsets[id]=length;add(`${id} 0 obj\n${body}`);if(data){add('\nstream\n');add(data);add('\nendstream');}add('\nendobj\n');};
   obj(1,'<< /Type /Catalog /Pages 2 0 R >>');obj(2,`<< /Type /Pages /Count ${images.length} /Kids [${images.map((_,i)=>`${3+i*3} 0 R`).join(' ')}] >>`);
   images.forEach((image, index) => {
     const id = 3 + index * 3;
-    const unit = 720 / Math.max(image.width, image.height);
-    const width = +(image.width * unit).toFixed(3);
-    const height = +(image.height * unit).toFixed(3);
-    obj(id, `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << /XObject << /Img ${id+1} 0 R >> >> /Contents ${id+2} 0 R >>`);
+    const { width, height, trim, art } = pdfPageLayout(image, print);
+    const numbers = values => values.map(value => +value.toFixed(3)).join(' ');
+    const media = numbers([0, 0, width, height]);
+    const printBoxes = trim ? ` /TrimBox [${numbers(trim)}] /BleedBox [${media}]` : '';
+    obj(id, `<< /Type /Page /Parent 2 0 R /MediaBox [${media}]${printBoxes} /Resources << /XObject << /Img ${id+1} 0 R >> >> /Contents ${id+2} 0 R >>`);
     obj(id+1, `<< /Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${image.data.length} >>`, image.data);
-    const stream = enc.encode(`q ${width} 0 0 ${height} 0 0 cm /Img Do Q`);
+    const stream = enc.encode(`q ${numbers([art[0], 0, 0, ...art.slice(1)])} cm /Img Do Q`);
     obj(id+2, `<< /Length ${stream.length} >>`, stream);
   });
   const start=length;add(`xref\n0 ${offsets.length}\n0000000000 65535 f \n`);for(const offset of offsets.slice(1))add(`${String(offset).padStart(10,'0')} 00000 n \n`);add(`trailer\n<< /Size ${offsets.length} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF`);return new Blob(parts,{type:'application/pdf'});

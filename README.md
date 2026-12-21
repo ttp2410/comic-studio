@@ -61,7 +61,8 @@ The first launch compiles the application. Keep the terminal running while using
 - **Creative workspace** — Compose scenes using your own characters, backgrounds, and artwork.
 - **Dialogue** — Add dialogue and bring your characters to life, with Vietnamese text support.
 - **Multi-page editing** — Create anything from a single comic strip to an entire chapter.
-- **Export your way** — Save individual pages as PNG or bundle your entire comic as PDF or CBZ.
+- **Digital and print export** — Save PNG pages, a CBZ archive, or a PDF with a paper size, bleed, and safe margins.
+- **Video export** — Trim clips, set page durations, and export MP4 with the clips’ audio. Combining pages into one MP4 requires FFmpeg.
 - **Local-first** — Keep your projects, artwork, and exports on your own computer.
 
 No accounts. No cloud storage required. Your stories stay yours.

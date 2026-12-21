@@ -1,4 +1,5 @@
 const strokes = {
+  grip: '<path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" stroke-width="3"/>',
   video: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>',
   edit: '<path d="m14 6 4 4M4 20l4-.8L20 7l-4-4L4 15z"/>',
   sidebarRight: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M14 4v16M16.5 8h2M16.5 12h2"/>',

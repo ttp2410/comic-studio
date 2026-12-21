@@ -1,6 +1,6 @@
 import { bindStaticCopy, currentLanguage, formatDate, relativeTime, setLanguage, t } from './i18n.js';
 import { installStudio } from './studio.js';
-import {zipStore,rasterPdf,selectedPageIndexes} from './exports.js';
+import { zipStore, rasterPdf, selectedPageIndexes, videoClipRange } from './exports.js';
 import { icon, languageFlag } from './icons.js';
 import { uid } from './ids.js';
 import { fonts, drawPage, drawBubble, includesPoint, localPoint, bubbleStyles, repeatedTextBounds } from './drawing.js';
@@ -26,7 +26,6 @@ const layoutSwatches = ['preview-aqua', 'preview-cosmic', 'preview-mauve'].map(s
 const images = new Map();
 const maxPages = 200;
 const supported = new Map([['png', 'png'], ['jpg', 'jpeg'], ['jpeg', 'jpeg'], ['webp', 'webp'], ['gif', 'gif'], ['svg', 'svg']]);
-const pageMime = 'application/x-comic-page';
 const assetMime = 'application/x-comic-asset';
 const layoutMime = 'application/x-comic-layout';
 const bubbleMime = 'application/x-comic-bubble';
@@ -298,6 +297,7 @@ function loadVideo(url, name) {
 function releaseMedia(image) {
   if (image instanceof HTMLVideoElement) {
     image.pause();
+    image.onended = null;
     image.removeAttribute('src');
     image.load();
   } else {
@@ -309,7 +309,10 @@ function releaseMedia(image) {
 function pauseVideos(except) {
   ++videoPlayback;
   for (const { image } of images.values()) {
-    if (image instanceof HTMLVideoElement && image !== except) image.pause();
+    if (image instanceof HTMLVideoElement && image !== except) {
+      image.pause();
+      image.onended = null;
+    }
   }
 }
 
@@ -331,19 +334,29 @@ function loadAssetImage(asset, variant, endpoint) {
   return { image, ready };
 }
 
-function imageEntry(id) {
+function imageEntry(id, retry = false) {
   const asset = assetOf(id);
   if (!asset) return undefined;
+  if (retry && images.get(id)?.failed) images.delete(id);
   if (!images.has(id)) {
     const entry = loadAssetImage(asset, 'preview');
     entry.ready.then(() => {
       if (images.get(id) !== entry) return;
       scheduleDraw();
       scheduleThumbnails();
-    }).catch(() => {});
+    }).catch(() => { entry.failed = true; });
     images.set(id, entry);
   }
   return images.get(id);
+}
+
+async function readMedia(entry) {
+  entry.readers = (entry.readers || 0) + 1;
+  try {
+    return await entry.ready;
+  } finally {
+    entry.readers--;
+  }
 }
 
 function trimImageCache() {
@@ -352,7 +365,7 @@ function trimImageCache() {
     .filter(entry => entry.id === activePage || visiblePages.has(entry.id))
     .flatMap(entry => entry.items.filter(item => item.type === 'image' && !item.hidden).map(item => item.asset)));
   for (const [id, entry] of images) {
-    if (!retained.has(id) && (entry.image.complete || entry.image instanceof HTMLVideoElement)) {
+    if (!entry.readers && !retained.has(id) && (entry.image.complete || entry.image instanceof HTMLVideoElement)) {
       images.delete(id);
       releaseMedia(entry.image);
     }
@@ -397,17 +410,44 @@ function paintActivePage() {
   });
 }
 
-function paintVideoFrames(video, assetId, playback) {
+function seekVideo(video, time) {
+  if (!video.seeking && Math.abs(video.currentTime - time) < .005) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const events = new AbortController();
+    const finish = error => {
+      clearTimeout(timeout);
+      events.abort();
+      if (error) reject(error);
+      else resolve();
+    };
+    const failed = () => finish(Error(t("Không thể tua video.")));
+    const timeout = setTimeout(failed, 10000);
+    video.addEventListener('seeked', () => finish(), { signal: events.signal, once: true });
+    video.addEventListener('error', failed, { signal: events.signal, once: true });
+    try { video.currentTime = time; }
+    catch { failed(); }
+  });
+}
+
+function paintVideoFrames(video, item, playback) {
   const next = () => {
-    if (playback !== videoPlayback || video.paused) return;
-    if ($('editor').hidden || !page()?.items.some(item => item.asset === assetId && !item.hidden)) {
+    if (playback !== videoPlayback) return;
+    if ($('editor').hidden || !page()?.items.some(entry => entry.id === item.id && !entry.hidden)) {
       video.pause();
       return;
     }
     if (!drawFrame) paintActivePage();
+    if (video.currentTime >= videoClipRange(item, video.duration).end || video.ended) {
+      video.pause();
+      video.onended = null;
+      if (selected()?.id === item.id) renderInspector();
+      return;
+    }
+    if (video.paused) return;
     if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(next);
     else requestAnimationFrame(next);
   };
+  video.onended = next;
   next();
 }
 
@@ -537,8 +577,8 @@ function translatePageList() {
     const label = nameOfPage(index);
     const button = sheet.querySelector('.sheet-label');
     button.textContent = label + (entry.name ? ` · ${entry.name}` : '') + (entry.status === 'done' ? ' ✓' : '');
-    button.draggable = project.pages.length > 1;
-    button.title = button.draggable ? t("Kéo tên trang để đổi thứ tự.") : '';
+    button.toggleAttribute('data-page-reorder', project.pages.length > 1);
+    button.title = button.hasAttribute('data-page-reorder') ? t("Kéo tên trang để đổi thứ tự.") : '';
     sheet.querySelector('canvas').setAttribute('aria-label', t("{0} — bấm để chỉnh sửa", label));
     $('page-jump').options[index].textContent = `${label} / ${project.pages.length}`;
   }
@@ -571,6 +611,13 @@ function activateSheet(event) {
   if (target && target.dataset.sheet !== activePage && !pointer) focusPage(target.dataset.sheet, false);
 }
 
+// Activate the sheet before the studio's capture listener resolves grouped layers.
+stage.addEventListener('pointerdown', event => {
+  if (event.button === 0 && event.target.tagName === 'CANVAS' && tool !== 'hand' && !space && !pro?.busy()) {
+    activateSheet(event);
+  }
+}, true);
+
 function onCanvas(type, handler) {
   stage.addEventListener(type, event => {
     if (event.target.tagName !== 'CANVAS') return;
@@ -578,91 +625,181 @@ function onCanvas(type, handler) {
     handler(event);
   });
 }
-$('board').addEventListener('click', event => {
+const pageBoard = $('board');
+let pageDrag;
+let suppressPageClick = false;
+
+pageBoard.addEventListener('click', event => {
+  if (suppressPageClick && event.detail > 0) {
+    suppressPageClick = false;
+    return;
+  }
   const id = event.target.closest('[data-open-page]')?.dataset.openPage;
   if (id) focusPage(id);
 });
-const pageBoard = $('board');
-let draggedPage = null;
-let pageDropMarker = null;
-let pageDragPosition = null;
-let pageDragFrame = 0;
 
-function clearPageDropMarker() {
-  if (pageDropMarker) delete pageDropMarker.dataset.pageDrop;
-  pageDropMarker = null;
-}
-
-function pageDropTarget({ clientX, clientY }) {
-  const sheet = document.elementFromPoint(clientX, clientY)?.closest('.page-sheet')
-    || document.elementFromPoint(clientX - 18, clientY)?.closest('.page-sheet')
-    || document.elementFromPoint(clientX + 18, clientY)?.closest('.page-sheet');
-  if (!sheet || !pageBoard.contains(sheet) || sheet.dataset.sheet === draggedPage) return null;
-  const bounds = sheet.getBoundingClientRect();
-  return { sheet, after: clientX >= bounds.left + bounds.width / 2 };
-}
-
-function markPageDrop(target) {
-  if (pageDropMarker !== target?.sheet) clearPageDropMarker();
-  if (!target) return;
-  pageDropMarker = target.sheet;
-  const side = target.after ? 'after' : 'before';
-  if (pageDropMarker.dataset.pageDrop !== side) pageDropMarker.dataset.pageDrop = side;
-}
-
-function scrollForPageReorder() {
-  pageDragFrame = 0;
-  if (!pageDragPosition || !scrollAtStageEdge(pageDragPosition)) return;
-  markPageDrop(pageDropTarget(pageDragPosition));
-  pageDragFrame = requestAnimationFrame(scrollForPageReorder);
-}
-
-function clearPageDragPosition() {
-  pageDragPosition = null;
-  cancelAnimationFrame(pageDragFrame);
-  pageDragFrame = 0;
-  clearPageDropMarker();
-}
-
-pageBoard.addEventListener('dragstart', event => {
-  const label = event.target.closest('[data-open-page]');
-  if (!label || !project || project.pages.length < 2 || switching || exporting) {
-    if (label) event.preventDefault();
-    return;
+function pageDropTarget(drag, bounds) {
+  const { clientX, clientY } = drag;
+  if (clientX < bounds.left || clientX >= bounds.left + stage.clientWidth
+    || clientY < bounds.top || clientY >= bounds.top + stage.clientHeight) return null;
+  const x = clientX - bounds.left + stage.scrollLeft;
+  let low = 0, high = drag.sheets.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (x < drag.sheets[middle].middle) high = middle;
+    else low = middle + 1;
   }
-  draggedPage = label.dataset.openPage;
-  event.dataTransfer.setData(pageMime, draggedPage);
-  event.dataTransfer.effectAllowed = 'move';
+  if (low === drag.source || low === drag.source + 1) return null;
+  const before = drag.sheets[low - 1];
+  const after = drag.sheets[low];
+  return {
+    sheet: (after || before).sheet,
+    after: !after,
+    slot: low
+  };
+}
+
+function showPagePlaceholder(drag, target) {
+  const slot = target?.slot ?? drag.source;
+  if (slot === drag.previewSlot) return;
+  drag.previewSlot = slot;
+  for (const sheet of drag.shifted) sheet.style.removeProperty('--page-drag-shift');
+  drag.shifted.length = 0;
+
+  const source = drag.sheets[drag.source];
+  const width = source.right - source.left;
+  const movingForward = slot > drag.source;
+  let left = source.left;
+  if (slot !== drag.source) {
+    const first = movingForward ? drag.source + 1 : slot;
+    const end = movingForward ? slot : drag.source;
+    const shift = (width + drag.gap) * (movingForward ? -1 : 1);
+    for (let i = first; i < end; i++) {
+      const { sheet } = drag.sheets[i];
+      sheet.style.setProperty('--page-drag-shift', `${shift}px`);
+      drag.shifted.push(sheet);
+    }
+    left = movingForward ? drag.sheets[slot - 1].right - width : drag.sheets[slot].left;
+  }
+  drag.placeholder.style.translate = `${left}px`;
+}
+
+function pageDragScroll(drag, bounds, now) {
+  const elapsed = drag.lastFrame ? Math.min(32, now - drag.lastFrame) : 16;
+  const x = drag.clientX - bounds.left;
+  const y = drag.clientY - bounds.top;
+  if (y < 0 || y >= stage.clientHeight || x < -20 || x > stage.clientWidth + 20) return false;
+  const edge = Math.min(80, stage.clientWidth / 4);
+  const bias = x < edge ? -clamp((edge - x) / edge, 0, 1) : clamp((x - stage.clientWidth + edge) / edge, 0, 1);
+  if (bias === 0) return false;
+  const before = stage.scrollLeft;
+  stage.scrollLeft += Math.sign(bias) * Math.max(1, 27 * bias * bias * elapsed / 16);
+  return stage.scrollLeft !== before;
+}
+
+function paintPageDrag(now) {
+  const drag = pageDrag;
+  if (!drag?.preview) return;
+  drag.frame = 0;
+  const bounds = stage.getBoundingClientRect();
+  const scrolling = pageDragScroll(drag, bounds, now);
+  drag.lastFrame = now;
+  showPagePlaceholder(drag, pageDropTarget(drag, bounds));
+  const left = clamp(drag.clientX + 12, 6, window.innerWidth - drag.previewWidth - 6);
+  const top = clamp(drag.clientY + 15, 6, window.innerHeight - drag.previewHeight - 6);
+  drag.preview.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+  if (scrolling) drag.frame = requestAnimationFrame(paintPageDrag);
+}
+
+pageBoard.addEventListener('pointerdown', event => {
+  suppressPageClick = false;
+  const label = event.target.closest('[data-page-reorder]');
+  if (!label || event.button !== 0 || !event.isPrimary || space || pageDrag || pointer || switching || exporting) return;
+  pageDrag = {
+    id: event.pointerId, label, startX: event.clientX, startY: event.clientY,
+    sourceSheet: label.closest('[data-sheet]'), model: project
+  };
+  label.setPointerCapture(event.pointerId);
 });
 
-pageBoard.addEventListener('dragover', event => {
-  if (!draggedPage || !event.dataTransfer.types.includes(pageMime)) return;
+pageBoard.addEventListener('pointermove', event => {
+  const drag = pageDrag;
+  if (drag?.id !== event.pointerId) return;
+  if (!drag.preview) {
+    if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < (event.pointerType === 'touch' ? 9 : 5)) return;
+    const stageBounds = stage.getBoundingClientRect();
+    const origin = stageBounds.left - stage.scrollLeft;
+    drag.sheets = Array.from(pageBoard.children, sheet => {
+      const bounds = sheet.getBoundingClientRect();
+      const left = bounds.left - origin, right = bounds.right - origin;
+      return { sheet, left, right, middle: (left + right) / 2 };
+    });
+    drag.source = drag.sheets.findIndex(entry => entry.sheet === drag.sourceSheet);
+    drag.gap = drag.sheets[1].left - drag.sheets[0].right;
+    drag.shifted = [];
+    const paper = drag.sourceSheet.querySelector('canvas').getBoundingClientRect();
+    drag.placeholder = document.createElement('div');
+    drag.placeholder.className = 'page-drop-placeholder';
+    drag.placeholder.setAttribute('aria-hidden', 'true');
+    drag.placeholder.textContent = t("Thả trang ở đây");
+    Object.assign(drag.placeholder.style, {
+      top: `${paper.top - stageBounds.top + stage.scrollTop}px`,
+      width: `${paper.width}px`, height: `${paper.height}px`
+    });
+    showPagePlaceholder(drag, null);
+    stage.append(drag.placeholder);
+    drag.preview = document.createElement('div');
+    drag.preview.className = 'page-drag-preview';
+    drag.preview.setAttribute('aria-hidden', 'true');
+    drag.preview.textContent = drag.label.textContent;
+    document.body.append(drag.preview);
+    drag.previewWidth = drag.preview.offsetWidth;
+    drag.previewHeight = drag.preview.offsetHeight;
+    stage.classList.add('reordering-pages');
+    drag.sourceSheet.setAttribute('data-page-dragging', '');
+    suppressPageClick = true;
+  }
   event.preventDefault();
-  pageDragPosition = { clientX: event.clientX, clientY: event.clientY };
-  const target = pageDropTarget(pageDragPosition);
-  markPageDrop(target);
-  if (!pageDragFrame) pageDragFrame = requestAnimationFrame(scrollForPageReorder);
-  event.dataTransfer.dropEffect = target ? 'move' : 'none';
+  drag.clientX = event.clientX;
+  drag.clientY = event.clientY;
+  if (!drag.frame) drag.frame = requestAnimationFrame(paintPageDrag);
 });
 
-pageBoard.addEventListener('dragleave', event => {
-  if (!pageBoard.contains(event.relatedTarget)) clearPageDragPosition();
-});
+function finishPageReorder(event, commit) {
+  const drag = pageDrag;
+  if (!drag) return;
+  const target = commit && drag.preview && drag.model === project
+    ? pageDropTarget({ ...drag, clientX: event.clientX, clientY: event.clientY }, stage.getBoundingClientRect())
+    : null;
+  pageDrag = null;
+  cancelAnimationFrame(drag.frame);
+  drag.preview?.remove();
+  drag.placeholder?.remove();
+  drag.sourceSheet.removeAttribute('data-page-dragging');
+  stage.classList.remove('reordering-pages');
+  for (const sheet of drag.shifted || []) sheet.style.removeProperty('--page-drag-shift');
+  if (drag.label.hasPointerCapture(drag.id)) drag.label.releasePointerCapture(drag.id);
+  if (target) reorderPage(drag.sourceSheet.dataset.sheet, target.sheet.dataset.sheet, target.after);
+}
 
-pageBoard.addEventListener('dragend', () => {
-  draggedPage = null;
-  clearPageDragPosition();
+pageBoard.addEventListener('pointerup', event => {
+  if (pageDrag?.id === event.pointerId) finishPageReorder(event, true);
 });
-
-pageBoard.addEventListener('drop', event => {
-  if (!draggedPage || !event.dataTransfer.types.includes(pageMime)) return;
+for (const type of ['pointercancel', 'lostpointercapture']) {
+  pageBoard.addEventListener(type, event => {
+    if (pageDrag?.id === event.pointerId) finishPageReorder(event, false);
+  });
+}
+document.addEventListener('keydown', event => {
+  if (!pageDrag || event.key !== 'Escape') return;
   event.preventDefault();
   event.stopPropagation();
-  const target = pageDropTarget(event);
-  const source = draggedPage;
-  draggedPage = null;
-  clearPageDragPosition();
-  if (target) reorderPage(source, target.sheet.dataset.sheet, target.after);
+  finishPageReorder(event, false);
+}, true);
+window.addEventListener('blur', event => finishPageReorder(event, false));
+window.addEventListener('resize', event => finishPageReorder(event, false));
+stage.addEventListener('scroll', () => {
+  if (pageDrag?.preview && !pageDrag.frame) pageDrag.frame = requestAnimationFrame(paintPageDrag);
 });
 $('page-jump').addEventListener('change', event => focusPage(event.target.value));
 function stepPage(offset) {
@@ -701,8 +838,14 @@ function libraryAssetKind(asset) {
   return 'character';
 }
 
+let assetDragActive = false;
+let deferredAssetRender;
 function renderAssets({ openArtwork = false } = {}) {
   if (!project) return;
+  if (assetDragActive) {
+    deferredAssetRender = { openArtwork: openArtwork || deferredAssetRender?.openArtwork };
+    return;
+  }
   const list = $('asset-list');
   const query = normalize($('asset-search').value.trim());
   const favorites = $('favorites-only').checked;
@@ -906,23 +1049,76 @@ function textLayerLabel(item) {
   return bubbleStyles[item.style]?.tag ? 'Tag' : t("Lời thoại");
 }
 
+const collapsedLayerGroups = new Set();
+const layerList = $('layer-list');
+let draggedLayer = null;
+let layerToRename = null;
+let layerMarkup = '';
+
+function layerName(item) {
+  return item.layerName || (item.type === 'bubble' ? item.text || textLayerLabel(item) : assetName(item.asset) || t("Ảnh"));
+}
+
+function layerStack(item) {
+  return item.free ? 'page' : `${item.panel}:${item.background ? 'background' : 'artwork'}`;
+}
+
 function renderLayers() {
-  if (!page()) return;
-  const entries = [...page().items.filter(item => item.background && !item.free),
-    ...page().items.filter(item => !item.background && !item.free), ...page().items.filter(item => item.free)].reverse();
-  $('layer-list').innerHTML = entries.length ? entries.map(item => {
-    const name = item.type === 'bubble' ? item.text || textLayerLabel(item) : assetName(item.asset) || t("Ảnh");
-    return `<div class="layer-row ${item.hidden ? 'layer-hidden' : ''}" data-layer="${item.id}" data-selected="${selection === item.id}">
-      <button type="button" class="layer-select" data-select-layer="${item.id}" aria-pressed="${selection === item.id}">${icon(item.type === 'bubble' ? 'bubble' : 'image', 15)}<span>${escapeHtml(name)}</span><small>${item.background ? t("Nền") : item.free ? t("Trang") : 'K' + (item.panel + 1)}</small></button>
+  const model = page();
+  if (!model) return;
+  const entries = [...model.items.filter(item => item.background && !item.free),
+    ...model.items.filter(item => !item.background && !item.free), ...model.items.filter(item => item.free)].reverse();
+  const groups = new Map();
+  for (const item of entries) {
+    if (!item.group) continue;
+    if (!groups.has(item.group)) groups.set(item.group, { count: 0, number: groups.size + 1 });
+    groups.get(item.group).count++;
+  }
+  const shownGroups = new Set();
+  const markup = entries.length ? entries.map(item => {
+    const name = layerName(item);
+    const group = groups.get(item.group);
+    const grouped = group?.count > 1;
+    const collapsed = grouped && collapsedLayerGroups.has(`${model.id}:${item.group}`);
+    let heading = '';
+    if (grouped && !shownGroups.has(item.group)) {
+      shownGroups.add(item.group);
+      heading = `<button type="button" class="layer-group" data-layer-group="${escapeHtml(item.group)}" aria-expanded="${!collapsed}">
+        ${icon(collapsed ? 'chevronRight' : 'down', 14)} <span>${t("Nhóm {0}", group.number)}</span><small>${group.count}</small></button>`;
+    }
+    if (collapsed) return heading;
+    return heading + `<div class="layer-row ${item.hidden ? 'layer-hidden' : ''}${grouped ? ' layer-group-member' : ''}" data-layer="${item.id}" data-selected="${selection === item.id}">
+      <button type="button" class="layer-control layer-handle" draggable="true" title="${t("Kéo để xếp lớp · Alt + ↑ hoặc ↓")}" aria-label="${t("Xếp lớp {0}", escapeHtml(name))}">${icon('grip', 14)}</button>
+      <button type="button" class="layer-select" draggable="true" data-select-layer="${item.id}" aria-pressed="${selection === item.id}">${icon(item.type === 'bubble' ? 'bubble' : 'image', 15)}<span>${escapeHtml(name)}</span><small>${item.background ? t("Nền") : item.free ? t("Trang") : 'K' + (item.panel + 1)}</small></button>
+      <button type="button" class="layer-control" data-layer-action="rename" title="${t("Đổi tên lớp")}" aria-label="${t("Đổi tên lớp")}">${icon('edit', 14)}</button>
       <button type="button" class="layer-control" data-layer-action="hidden" aria-label="${item.hidden ? t("Hiện") : t("Ẩn")} ${escapeHtml(name)}" title="${item.hidden ? t("Hiện lớp") : t("Ẩn lớp")}">${icon(item.hidden ? 'eyeOff' : 'eye', 14)}</button>
       <button type="button" class="layer-control" data-layer-action="locked" aria-label="${item.locked ? t("Mở khóa") : t("Khóa")} ${escapeHtml(name)}" title="${item.locked ? t("Mở khóa") : t("Khóa vị trí")}">${icon(item.locked ? 'lock' : 'unlock', 14)}</button></div>`;
   }).join('') : `<p class="muted">${t("Thêm ảnh hoặc lời thoại để bắt đầu.")}</p>`;
+  if (markup !== layerMarkup) {
+    layerList.innerHTML = markup;
+    layerMarkup = markup;
+  }
 }
-$('layer-list').addEventListener('click', event => {
+layerList.addEventListener('click', event => {
+  const group = event.target.closest('[data-layer-group]');
+  if (group) {
+    const key = `${activePage}:${group.dataset.layerGroup}`;
+    if (!collapsedLayerGroups.delete(key)) collapsedLayerGroups.add(key);
+    renderLayers();
+    layerList.querySelector(`[data-layer-group="${CSS.escape(group.dataset.layerGroup)}"]`)?.focus();
+    return;
+  }
   const id = event.target.closest('[data-layer]')?.dataset.layer;
   const item = page()?.items.find(item => item.id === id);
   if (!item) return;
   const property = event.target.closest('[data-layer-action]')?.dataset.layerAction;
+  if (property === 'rename') {
+    layerToRename = { page: activePage, id };
+    $('layer-name').value = layerName(item);
+    $('layer-name-dialog').showModal();
+    $('layer-name').select();
+    return;
+  }
   if (property) {
     const layers = property === 'locked' && item.group
       ? page().items.filter(entry => entry.group === item.group) : [item];
@@ -935,6 +1131,91 @@ $('layer-list').addEventListener('click', event => {
   setTool('select');
   renderInspector();
   scheduleDraw();
+});
+
+$('layer-name-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const item = layerToRename?.page === activePage && page().items.find(entry => entry.id === layerToRename.id);
+  const name = $('layer-name').value.trim().normalize('NFC');
+  if (item && name !== (item.layerName || '')) change(() => {
+    if (name) item.layerName = name;
+    else delete item.layerName;
+  });
+  $('layer-name-dialog').close();
+  if (item) layerList.querySelector(`[data-layer="${CSS.escape(item.id)}"] [data-layer-action="rename"]`)?.focus();
+});
+
+function canReorderLayer(source, target) {
+  return source && target && source !== target && layerStack(source) === layerStack(target);
+}
+
+function reorderLayer(source, target, above) {
+  if (!canReorderLayer(source, target)) return;
+  const { items } = page();
+  const sourceIndex = items.indexOf(source);
+  const targetIndex = items.indexOf(target);
+  if (sourceIndex < 0 || targetIndex < 0) return;
+  const destination = targetIndex + Number(above) - Number(sourceIndex < targetIndex);
+  if (destination === sourceIndex) return;
+  change(() => {
+    items.splice(sourceIndex, 1);
+    items.splice(destination, 0, source);
+  });
+}
+
+const layerRow = event => event.target.closest('[data-layer]');
+layerList.addEventListener('dragstart', event => {
+  const row = layerRow(event);
+  if (!row || !event.target.closest('.layer-handle, .layer-select')) return;
+  draggedLayer = page().items.find(item => item.id === row.dataset.layer);
+  event.dataTransfer.setData('application/x-comic-layer', row.dataset.layer);
+  event.dataTransfer.effectAllowed = 'move';
+});
+
+function clearLayerDrop() {
+  layerList.querySelector('[data-layer-drop]')?.removeAttribute('data-layer-drop');
+}
+
+function layerDrop(event) {
+  const row = layerRow(event);
+  const target = row && page()?.items.find(item => item.id === row.dataset.layer);
+  if (!event.dataTransfer.types.includes('application/x-comic-layer') || !canReorderLayer(draggedLayer, target)) return null;
+  const box = row.getBoundingClientRect();
+  return { row, target, above: event.clientY < box.top + box.height / 2 };
+}
+
+layerList.addEventListener('dragover', event => {
+  clearLayerDrop();
+  const drop = layerDrop(event);
+  if (!drop) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'move';
+  drop.row.dataset.layerDrop = drop.above ? 'above' : 'below';
+});
+layerList.addEventListener('dragleave', event => {
+  if (!layerList.contains(event.relatedTarget)) clearLayerDrop();
+});
+layerList.addEventListener('dragend', () => {
+  clearLayerDrop();
+  draggedLayer = null;
+});
+layerList.addEventListener('drop', event => {
+  const drop = layerDrop(event);
+  clearLayerDrop();
+  if (!drop) return;
+  event.preventDefault();
+  reorderLayer(draggedLayer, drop.target, drop.above);
+  draggedLayer = null;
+});
+layerList.addEventListener('keydown', event => {
+  if (!event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key) || !event.target.closest('.layer-handle')) return;
+  const source = page().items.find(item => item.id === layerRow(event)?.dataset.layer);
+  if (!source) return;
+  event.preventDefault();
+  const stack = page().items.filter(item => layerStack(item) === layerStack(source));
+  const above = event.key === 'ArrowUp';
+  reorderLayer(source, stack[stack.indexOf(source) + (above ? 1 : -1)], above);
+  layerList.querySelector(`[data-layer="${CSS.escape(source.id)}"] .layer-handle`)?.focus();
 });
 
 function opacityField(item, key = 'opacity', label = t("Độ mờ"), readout) {
@@ -956,6 +1237,11 @@ function fold(title, content, initiallyOpen = false) {
 
 function imageSizeField(name, label, value, max, disabled) {
   return field(name, label, `<input FIELD ${rangeNumber(25, max)} inputmode="numeric" value="${Math.round(value)}"${disabled}>`);
+}
+
+function pageDurationField(model) {
+  return field('videoDuration', t("Thời lượng trang (giây)"),
+    `<input FIELD type="number" min="0.1" max="600" step="0.01" placeholder="${t("Tự động")}" value="${model.videoDuration ?? ''}">`);
 }
 
 function panelsOnGuide(model, key) {
@@ -1010,6 +1296,7 @@ function renderInspector() {
     const size = pageSize(current);
     const pageFields = `<div class="inspector-actions">${action('pageSize', 'fit', t("Kích thước · {0} × {1}", size.width, size.height))}</div><div class="fields">${input('spacing', t("Lề và khe (px)"), spacingOf(current), rangeNumber(0, 80, .1))}
       ${input('pageRadius', t("Bo trang (px)"), current.radius ?? 0, rangeNumber(0, 160))}</div>
+      ${pageDurationField(current)}
       <p class="property-caption">${t("Viền mặc định · Khung chỉnh riêng sẽ giữ kiểu riêng.")}</p>
       <div class="fields">${input('pageBorderColor', t("Màu viền chung"), pageBorder.borderColor, 'type="color"')}${input('pageBorderWidth', t("Độ dày chung (px)"), pageBorder.borderWidth, rangeNumber(0,32,.5))}</div>
       ${select('pageBorderStyle', t("Kiểu viền chung"), pageBorder.borderStyle, borderLabels())}
@@ -1103,7 +1390,13 @@ function renderInspector() {
     </div>` : '';
     inspector.innerHTML = `${panelNavigation}<div class="image-selection-details">
       <p class="selection-note">${escapeHtml(assetName(item.asset) || t("Ảnh trên trang"))}</p>
-      ${video ? action('toggleVideo', 'video', t(images.get(item.asset)?.image.paused === false ? "Tạm dừng video" : "Phát video")) : ''}
+      ${video ? `${action('toggleVideo', 'video', t(images.get(item.asset)?.image.paused === false ? "Tạm dừng video" : "Phát video"))}
+        ${fold("Video & âm thanh", `<div class="fields">
+          ${input('videoStart', t("Bắt đầu (giây)"), item.videoStart ?? 0, rangeNumber(0, 3600, .01))}
+          ${field('videoEnd', t("Kết thúc (giây)"), `<input FIELD type="number" min="0.05" max="3600" step="0.01" placeholder="${t("Hết clip")}" value="${item.videoEnd ?? ''}">`)}
+        </div>
+        ${pageDurationField(current)}
+        <label class="aspect-lock"><input type="checkbox" data-field="videoMuted" ${item.videoMuted ? 'checked' : ''}> ${t("Tắt tiếng clip khi xuất")}</label>`, true)}` : ''}
       ${opacityField(item, 'opacity', t(item.background ? "Độ mờ ảnh nền" : "Độ mờ ảnh"))}
       <div class="image-size-fields" role="group" aria-label="${t("Kích thước trên trang")}">
         <p>${t("Kích thước trên trang")}</p>
@@ -1439,8 +1732,8 @@ async function addAsset(id, index = selectedPanel, position, background = false)
   const targetPage = activePage;
   const projectId = project.id;
   try {
-    const entry = local ? imageEntry(id) : loadAssetImage(shared, 'preview', characterApi());
-    const image = await entry.ready;
+    const entry = local ? imageEntry(id, true) : loadAssetImage(shared, 'preview', characterApi());
+    const image = await readMedia(entry);
     if (project?.id !== projectId || activePage !== targetPage || switching || $('editor').hidden) return;
     const imported = shared && await api(`${projectApi()}/use-character-image/${id}`, { method: 'POST' });
     if (project?.id !== projectId || activePage !== targetPage || switching || $('editor').hidden) return;
@@ -1460,20 +1753,35 @@ async function addAsset(id, index = selectedPanel, position, background = false)
   }
 }
 
-function fitImage(mode) {
+let pendingFit;
+async function fitImage(mode) {
   const item = selected();
-  const image = item?.type === 'image' && mediaDimensions(getImage(item.asset));
-  if (!image?.naturalWidth) return;
-  change(() => {
-    const frame = frames()[item.panel] || frames()[0];
-    const ratio = (mode === 'cover' ? Math.max : Math.min)(frame.w / image.naturalWidth, frame.h / image.naturalHeight);
-    item.free = false;
-    if (item.background) item.backgroundFit = mode;
-    item.w = image.naturalWidth * ratio;
-    item.h = image.naturalHeight * ratio;
-    item.x = frame.x + (frame.w - item.w) / 2;
-    item.y = frame.y + (frame.h - item.h) / 2;
-  });
+  if (item?.type !== 'image') return;
+  const model = page();
+  const request = {};
+  pendingFit = request;
+  const current = () => pendingFit === request && page() === model && selected() === item && !$('editor').hidden;
+  try {
+    const entry = imageEntry(item.asset, true);
+    if (!entry) throw Error(t("Trang bị thiếu ảnh nguồn."));
+    const { naturalWidth, naturalHeight } = mediaDimensions(await readMedia(entry));
+    if (!current() || pointer) return;
+    if (!naturalWidth || !naturalHeight) throw Error(t("Không thể đọc ảnh “{0}”.", assetName(item.asset)));
+    change(() => {
+      const frame = frames()[item.panel] || frames()[0];
+      const ratio = (mode === 'cover' ? Math.max : Math.min)(frame.w / naturalWidth, frame.h / naturalHeight);
+      item.free = false;
+      if (item.background) item.backgroundFit = mode;
+      item.w = naturalWidth * ratio;
+      item.h = naturalHeight * ratio;
+      item.x = frame.x + (frame.w - item.w) / 2;
+      item.y = frame.y + (frame.h - item.h) / 2;
+    });
+  } catch (error) {
+    if (current()) toast(error.message);
+  } finally {
+    if (pendingFit === request) pendingFit = undefined;
+  }
 }
 
 function alignItem(direction) {
@@ -1602,15 +1910,21 @@ const inspectorActions = {
     const item = selected();
     if (!isVideoAsset(assetOf(item?.asset))) return;
     try {
-      const { image, ready } = imageEntry(item.asset);
+      const entry = imageEntry(item.asset, true);
+      const { image } = entry;
       if (!image.paused) pauseVideos();
       else {
-        if (image.readyState < 2) await ready;
-        if (selected()?.id !== item.id || $('editor').hidden) return;
         pauseVideos(image);
         const playback = videoPlayback;
+        if (image.readyState < 2) await readMedia(entry);
+        if (playback !== videoPlayback || selected() !== item || $('editor').hidden) return;
+        image.loop = false;
+        const clip = videoClipRange(item, image.duration);
+        if (image.currentTime < clip.start || image.currentTime >= clip.end || image.ended) await seekVideo(image, clip.start);
+        if (playback !== videoPlayback || selected() !== item) return;
         await image.play();
-        paintVideoFrames(image, item.asset, playback);
+        if (playback !== videoPlayback) return;
+        paintVideoFrames(image, item, playback);
       }
       renderInspector();
       scheduleDraw();
@@ -1714,6 +2028,35 @@ function updateInspector(modelChange, first = true) {
 function changeInspectorValue(control, commit = true) {
   const key = control.dataset.field;
   if (!page() || !key || key === 'text') return;
+  if (['videoStart', 'videoEnd', 'videoDuration', 'videoMuted'].includes(key)) {
+    if (!commit) return;
+    const model = key === 'videoDuration' ? page() : selected();
+    if (!model) return;
+    let value = control.value === '' ? undefined : control.valueAsNumber;
+    if (key === 'videoMuted') value = control.checked || undefined;
+    else if (value !== undefined) {
+      if (!Number.isFinite(value)) return;
+      let min = Number(control.min), max = Number(control.max);
+      if (key === 'videoStart' || key === 'videoEnd') {
+        const duration = images.get(model.asset)?.image.duration;
+        if (Number.isFinite(duration)) max = Math.min(max, Math.max(0, duration - (key === 'videoStart' ? .05 : 0)));
+        if (key === 'videoStart' && model.videoEnd) max = Math.min(max, Math.max(0, model.videoEnd - .05));
+        if (key === 'videoEnd') min = Math.max(min, (model.videoStart || 0) + .05);
+      }
+      value = clamp(value, Math.min(min, max), max);
+      if (key === 'videoStart' && value === 0) value = undefined;
+    }
+    if (control.type === 'number') control.defaultValue = control.value = value ?? (key === 'videoStart' ? 0 : '');
+    if (model[key] === value) return;
+    pauseVideos();
+    updateInspector(() => {
+      if (value === undefined) delete model[key];
+      else model[key] = value;
+    });
+    const play = inspector.querySelector('[data-action="toggleVideo"]');
+    if (play) play.lastChild.textContent = t("Phát video");
+    return;
+  }
   const numeric = control.type === 'number' || control.type === 'range';
   let value = control.value;
   if (numeric) {
@@ -1730,8 +2073,7 @@ function changeInspectorValue(control, commit = true) {
   const item = selected();
   if (key === 'lockAspect') {
     if (item?.type === 'image' && !positionLocked(item) && (item.lockAspect !== false) !== control.checked) {
-      change(() => { item.lockAspect = control.checked; });
-      inspector.querySelector('[data-field="lockAspect"]')?.focus({ preventScroll: true });
+      updateInspector(() => { item.lockAspect = control.checked; });
     }
     return;
   }
@@ -1856,7 +2198,7 @@ inspector.addEventListener('input', ({ target }) => {
   }
 });
 inspector.addEventListener('keydown', event => {
-  if (event.key !== 'Enter' || !event.target.matches('.image-size-fields input')) return;
+  if (event.key !== 'Enter' || !event.target.matches('.image-size-fields input, input[type="number"][data-field^="video"]')) return;
   event.preventDefault();
   event.target.blur();
 });
@@ -2306,10 +2648,17 @@ for (const { id, selector, key, mime } of dragTypes) {
   $(id).addEventListener('dragstart', (event) => {
     const value = event.target.closest(selector)?.dataset[key];
     if (!value) return;
+    if (mime === assetMime) assetDragActive = true;
     event.dataTransfer.setData(mime, value);
     event.dataTransfer.effectAllowed = 'copy';
   });
 }
+$('asset-list').addEventListener('dragend', () => {
+  assetDragActive = false;
+  const options = deferredAssetRender;
+  deferredAssetRender = undefined;
+  if (options) renderAssets(options);
+});
 
 onCanvas('dragover', (event) => {
   const drag = dragTypes.find(({ mime }) => event.dataTransfer.types.includes(mime));
@@ -2343,7 +2692,8 @@ function imageDropTarget(event) {
   const model = project?.pages.find(entry => entry.id === target.closest('.page-sheet').dataset.sheet);
   if (!model || !ctx) return null;
   const point = position(event, target, model);
-  return panelAt(point.x, point.y, model) < 0 ? null : { target, model, point };
+  const panel = panelAt(point.x, point.y, model);
+  return panel < 0 ? null : { target, model, point, panel };
 }
 
 const libraryDropZone = $('library-panel');
@@ -2360,7 +2710,7 @@ function isEditorFileDrag(event) {
 }
 
 function libraryAcceptsDrop(event) {
-  return !$('assets-view').hidden && libraryDropZone.contains(event.target);
+  return libraryDropZone.contains(event.target);
 }
 
 document.addEventListener('dragover', event => {
@@ -2380,14 +2730,22 @@ document.addEventListener('drop', event => {
   if (!isEditorFileDrag(event)) return;
   event.preventDefault();
   highlightDropZone(null);
-  if (importing || exporting || switching || document.querySelector('dialog[open]')) return;
+  if (importing) {
+    toast(t("Đợi tệp đang nhập xong rồi thử lại."));
+    return;
+  }
+  if (exporting || switching || document.querySelector('dialog[open]')) return;
   const files = Array.from(event.dataTransfer.files);
   if (libraryAcceptsDrop(event)) {
     prepareImport(files, false);
     return;
   }
   const drop = imageDropTarget(event);
-  if (drop) void importComicImages(files, drop);
+  if (drop && files.length === 1 && /\.(mp4|webm)$/i.test(files[0].name)) {
+    void importPanelMedia(files[0], {
+      projectId: project.id, pageId: drop.model.id, panel: drop.panel, point: drop.point
+    }, false);
+  } else if (drop) void importComicImages(files, drop);
   else if (stage.contains(event.target)) toast(t("Thả ảnh vào bên trong khung truyện."));
 });
 
@@ -2487,6 +2845,7 @@ function fitZoom() {
 stage.addEventListener('wheel', event => {
   if (event.ctrlKey || event.metaKey) {
     event.preventDefault();
+    if (pageDrag?.preview) return;
     zoomTo(zoom * Math.exp(-event.deltaY * .008));
   } else if (stage.scrollHeight <= stage.clientHeight + 2 && Math.abs(event.deltaX) < Math.abs(event.deltaY)) {
     event.preventDefault();
@@ -2631,6 +2990,7 @@ function prepareImport(files, isFolder) {
     toast(t("Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG."));
     return;
   }
+  chooseView('assets', false);
   const root = pendingImport[0].path[0];
   const skipped = selectedFiles - pendingImport.length;
   const description = skipped ? t(" {0} tệp có định dạng khác sẽ được bỏ qua.", skipped) : '';
@@ -2646,6 +3006,7 @@ function prepareImport(files, isFolder) {
   $('character-names').replaceChildren(...[...new Set([...sharedCharacters, ...project.assets].filter(asset => libraryAssetKind(asset) === 'character').map(asset => asset.character))]
     .map((name) => Object.assign(document.createElement('option'), { value: name })));
   $('import-dialog').showModal();
+  $('character-name').focus();
 }
 
 async function readLocalImage(file) {
@@ -2787,7 +3148,7 @@ $('import-form').addEventListener('submit', async (event) => {
     return;
   }
   importing = true;
-  const button = event.submitter;
+  const button = event.submitter || event.currentTarget.querySelector('[type="submit"]');
   button.disabled = true;
   $('import-dialog').querySelector('[data-close]').disabled = true;
   $('character-name').disabled = true;
@@ -2838,6 +3199,8 @@ $('import-form').addEventListener('submit', async (event) => {
         scheduleSave();
         await flushSave();
       }
+      $('asset-search').value = '';
+      $('favorites-only').checked = false;
       renderAssets();
     }
     $('import-dialog').close();
@@ -3650,13 +4013,47 @@ function exportRangeHasVideo(indexes) {
 
 function updateVideoExportOption(available) {
   const format = $('export-format');
-  const option = format.querySelector('[value="mp4"]');
-  if (available && !option) format.add(new Option(t("MP4 từng trang"), 'mp4'));
-  else if (available) option.textContent = t("MP4 từng trang");
-  else if (option) {
-    if (format.value === 'mp4') format.value = 'png';
-    option.remove();
+  for (const [value, label] of [['mp4', "MP4 từng trang"], ['mp4-joined', "Ghép thành một MP4"]]) {
+    const option = format.querySelector(`[value="${value}"]`);
+    if (available && !option) format.add(new Option(t(label), value));
+    else if (available) option.textContent = t(label);
+    else if (option) {
+      if (format.value === value) format.value = 'png';
+      option.remove();
+    }
   }
+}
+
+const printPresets = { a4: [210, 297], a5: [148, 210], letter: [215.9, 279.4] };
+const printInputs = [...$('export-print').querySelectorAll('input, select')];
+
+function updatePrintOptions() {
+  const pdf = $('export-format').value === 'pdf';
+  const paper = $('print-paper').value;
+  const settings = pdf && paper !== 'screen';
+  const fill = $('print-placement').value === 'fill';
+  $('export-print').hidden = !pdf;
+  $('print-settings').hidden = !settings;
+  $('print-custom').hidden = paper !== 'custom';
+  $('print-safe-field').hidden = fill;
+  $('print-hint').textContent = t(fill
+    ? "Trang phủ đến mép lề tràn. Nội dung ở mép có thể bị xén."
+    : "Nội dung nằm trong vùng an toàn. Lề tràn để trắng.");
+  for (const input of printInputs) input.disabled = exporting || Boolean(input.closest('[hidden]'));
+}
+
+function printSettings() {
+  const paper = $('print-paper').value;
+  if (paper === 'screen') return undefined;
+  const [width, height] = printPresets[paper] || [$('print-width').valueAsNumber, $('print-height').valueAsNumber];
+  const bleed = $('print-bleed').valueAsNumber;
+  const fill = $('print-placement').value === 'fill';
+  const safe = fill ? 0 : $('print-safe').valueAsNumber;
+  if (![width, height, bleed, safe].every(Number.isFinite) || safe * 2 >= Math.min(width, height)
+    || width < 30 || height < 30 || width > 1000 || height > 1000 || bleed < 0 || bleed > 20 || safe < 0 || safe > 40) {
+    throw Error(t("Kiểm tra kích thước giấy và lề in."));
+  }
+  return { width, height, bleed, safe, fill, followOrientation: paper !== 'custom' };
 }
 
 function updateExportInfo() {
@@ -3670,12 +4067,14 @@ function updateExportInfo() {
     const scale = Number($('export-scale').value);
     const hasVideo = exportRangeHasVideo(indexes);
     updateVideoExportOption(hasVideo);
-    const videoExport = $('export-format').value === 'mp4';
+    const format = $('export-format').value;
+    const videoExport = format.startsWith('mp4');
     $('export-video-hint').hidden = !hasVideo;
-    $('export-video-hint').textContent = t(videoExport
-      ? "Mỗi trang là một MP4 không tiếng. Trang tĩnh dài 2 giây. Giữ thẻ này mở khi xuất."
-      : "Video sẽ xuất dưới dạng khung hình đầu tiên.");
-    const dimensions = new Set(indexes.map(index => {
+    $('export-video-hint').textContent = t(format === 'mp4-joined'
+      ? "Ghép theo thứ tự trang, dùng khổ của trang đầu. Cần FFmpeg. Giữ thẻ này mở khi xuất."
+      : videoExport ? "Giữ tiếng gốc của các clip đang bật tiếng. Giữ thẻ này mở khi xuất."
+        : "Bản xuất tĩnh dùng khung hình tại điểm bắt đầu của clip.");
+    const dimensions = new Set((format === 'mp4-joined' ? indexes.slice(0, 1) : indexes).map(index => {
       const size = pageSize(project.pages[index]);
       return `${size.width * scale} × ${size.height * scale}`;
     }));
@@ -3686,10 +4085,12 @@ function updateExportInfo() {
     updateVideoExportOption(false);
     $('export-info').textContent = error.message;
   }
+  updatePrintOptions();
 }
 $('export-pages').addEventListener('input', updateExportInfo);
 $('export-scale').addEventListener('change', updateExportInfo);
 $('export-format').addEventListener('change', updateExportInfo);
+$('export-print').addEventListener('change', updatePrintOptions);
 
 function clearExportResult() {
   setExportDestination("Lưu trong", exportParent);
@@ -3722,15 +4123,21 @@ function png(canvas) {
 }
 
 function videoExportType() {
-  const types = ['video/mp4;codecs=avc1', 'video/mp4', 'video/webm;codecs=vp8', 'video/webm'];
+  const types = ['video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp8,opus', 'video/webm'];
   return types.find(type => globalThis.MediaRecorder?.isTypeSupported(type) && HTMLCanvasElement.prototype.captureStream);
 }
 
-async function recordPageVideo(canvas, drawFrame, videos, mimeType) {
+async function recordPageVideo(canvas, drawFrame, clips, duration, mimeType, audio) {
   if (document.hidden) throw Error(t("Giữ thẻ Comic Studio mở để xuất MP4."));
-  const duration = videos.length ? Math.max(...videos.map(video => video.duration)) : 2;
   if (!Number.isFinite(duration) || duration <= 0) throw Error(t("Không đọc được thời lượng video."));
   const stream = canvas.captureStream(30);
+  const destination = audio.createMediaStreamDestination();
+  const mix = audio.createGain();
+  const audible = clips.filter(clip => !clip.muted);
+  mix.gain.value = 1 / Math.max(1, audible.length);
+  mix.connect(destination);
+  for (const track of destination.stream.getAudioTracks()) stream.addTrack(track);
+  const sources = [];
   let recorder;
   let frame;
   let timeout;
@@ -3738,7 +4145,12 @@ async function recordPageVideo(canvas, drawFrame, videos, mimeType) {
   const tracks = stream.getTracks();
   let bytes = 0;
   try {
-    recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5_000_000 });
+    for (const { video } of audible) {
+      sources.push(audio.createMediaElementSource(video));
+      sources.at(-1).connect(mix);
+      video.muted = false;
+    }
+    recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 5_000_000, audioBitsPerSecond: 160_000 });
     return await new Promise((resolve, reject) => {
       const chunks = [];
       recorder.ondataavailable = ({ data }) => {
@@ -3757,7 +4169,7 @@ async function recordPageVideo(canvas, drawFrame, videos, mimeType) {
       timeout = setTimeout(() => reject(Error(t("Video xuất bị gián đoạn."))), (duration + 15) * 1000);
       drawFrame();
       recorder.start(1000);
-      for (const video of videos) {
+      for (const { video } of clips) {
         video.loop = false;
         void video.play().catch(reject);
       }
@@ -3765,12 +4177,14 @@ async function recordPageVideo(canvas, drawFrame, videos, mimeType) {
       let paintedAt = start;
       const paint = now => {
         try {
+          for (const { video, end } of clips) {
+            if (!video.paused && video.currentTime >= end) video.pause();
+          }
           if (now - paintedAt >= 32) {
             drawFrame();
             paintedAt = now;
           }
-          const done = videos.length ? videos.every(video => video.ended) && now - start >= 100
-            : now - start >= duration * 1000;
+          const done = now - start >= duration * 1000;
           if (done) recorder.stop();
           else frame = requestAnimationFrame(paint);
         } catch (error) {
@@ -3785,7 +4199,9 @@ async function recordPageVideo(canvas, drawFrame, videos, mimeType) {
     document.removeEventListener('visibilitychange', visibilityChanged);
     if (recorder?.state === 'recording') recorder.stop();
     for (const track of tracks) track.stop();
-    for (const video of videos) video.pause();
+    for (const source of sources) source.disconnect();
+    mix.disconnect();
+    for (const { video } of clips) video.pause();
   }
 }
 
@@ -3798,17 +4214,34 @@ async function exportPages() {
   const path = projectApi() + '/exports';
   let jobPath;
   let completed = false;
+  let audio;
   controls.forEach(control => { control.disabled = true; });
   clearExportResult();
+  updatePrintOptions();
   $('export-submit-label').textContent = t("Đang xuất…");
   try {
-    await flushSave();
     const indexes=selectedPageIndexes($('export-pages').value,project.pages.length);
     updateVideoExportOption(exportRangeHasVideo(indexes));
     const scale=Number($('export-scale').value),format=$('export-format').value;
-    const videoExport = format === 'mp4';
+    const videoExport = format.startsWith('mp4');
+    const joined = format === 'mp4-joined';
+    const print = format === 'pdf' ? printSettings() : undefined;
     const mimeType = videoExport ? videoExportType() : null;
-    if (videoExport && !mimeType) throw Error(t("Trình duyệt này không hỗ trợ ghi video từ trang."));
+    if (videoExport) {
+      if (!mimeType || !globalThis.AudioContext) throw Error(t("Trình duyệt này không hỗ trợ ghi video từ trang."));
+      if (document.hidden) throw Error(t("Giữ thẻ Comic Studio mở để xuất MP4."));
+      audio = new AudioContext();
+      let timeout;
+      try {
+        const unavailable = new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(Error(t("Trình duyệt chưa cho phép ghi âm thanh. Bấm Xuất ngay để thử lại."))), 5000);
+        });
+        await Promise.race([audio.resume(), unavailable]);
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+    await flushSave();
     const pages = structuredClone(indexes.map(i=>project.pages[i]));
     const repeatedText = structuredClone(project.meta?.repeatedText);
     const documents=[];let documentBytes=0;
@@ -3819,35 +4252,65 @@ async function exportPages() {
     jobPath = `${path}/${token}`;
     const output = document.createElement('canvas');
     const outputCtx = output.getContext('2d');
+    const artwork = joined ? document.createElement('canvas') : output;
+    const artworkCtx = joined ? artwork.getContext('2d') : outputCtx;
+    if (joined) {
+      const size = pageSize(pages[0]);
+      output.width = size.width * scale;
+      output.height = size.height * scale;
+    }
     progress.max = count;
     progress.value = 0;
     progress.hidden = false;
     for (const [index, entry] of pages.entries()) {
       const size = pageSize(entry);
       const width = size.width * scale, height = size.height * scale;
-      if (output.width !== width || output.height !== height) {
-        output.width = width;
-        output.height = height;
+      if (artwork.width !== width || artwork.height !== height) {
+        artwork.width = width;
+        artwork.height = height;
       }
       $('export-info').textContent = t("Đang xuất trang {0} / {1}…", index + 1, count);
-      const ids = new Set(entry.items.filter(item => item.type === 'image' && !item.hidden).map(item => item.asset));
       const originals = new Map();
+      const clips = new Map();
       try {
-        for (const id of ids) {
-          const asset = sourceAssets.get(id);
+        for (const item of entry.items) {
+          if (item.type !== 'image' || item.hidden) continue;
+          const asset = sourceAssets.get(item.asset);
           if (!asset) throw Error(t("Trang bị thiếu ảnh nguồn."));
-          const image = loadAssetImage(asset);
-          originals.set(id, image);
-          await image.ready;
+          if (isVideoAsset(asset)) {
+            const { image: video, ready } = loadAssetImage(asset);
+            const clip = { video, muted: Boolean(item.videoMuted) };
+            clips.set(item.id, clip);
+            await ready;
+            if (!Number.isFinite(video.duration) || video.duration <= 0) throw Error(t("Không đọc được thời lượng video."));
+            Object.assign(clip, videoClipRange(item, video.duration));
+            await seekVideo(video, clip.start);
+          } else if (!originals.has(asset.id)) {
+            const image = loadAssetImage(asset);
+            originals.set(asset.id, image);
+            await image.ready;
+          }
         }
-        const drawFrame = () => drawPage(outputCtx, entry, id => originals.get(id)?.image, { repeatedText });
+        const drawFrame = () => {
+          drawPage(artworkCtx, entry, (id, item) => clips.get(item.id)?.video || originals.get(id)?.image, { repeatedText });
+          if (!joined) return;
+          const fit = Math.min(output.width / artwork.width, output.height / artwork.height);
+          const w = artwork.width * fit, h = artwork.height * fit;
+          outputCtx.fillStyle = '#ffffff';
+          outputCtx.fillRect(0, 0, output.width, output.height);
+          outputCtx.drawImage(artwork, (output.width - w) / 2, (output.height - h) / 2, w, h);
+        };
         if (videoExport) {
-          const videos = [...originals.values()].map(({ image }) => image).filter(image => image instanceof HTMLVideoElement);
-          const blob = await recordPageVideo(output, drawFrame, videos, mimeType);
+          const segments = [...clips.values()];
+          const duration = entry.videoDuration || (segments.length ? Math.max(...segments.map(clip => clip.end - clip.start)) : 2);
+          const blob = await recordPageVideo(output, drawFrame, segments, duration, mimeType, audio);
           await api(`${jobPath}/${index + 1}`, { method: 'PUT', body: blob });
-        } else drawFrame();
+        } else {
+          drawFrame();
+        }
       } finally {
         for (const { image } of originals.values()) releaseMedia(image);
+        for (const { video } of clips.values()) releaseMedia(video);
       }
       if (videoExport) {
         progress.value = index + 1;
@@ -3858,12 +4321,13 @@ async function exportPages() {
       if(format!=='png'){const source=format==='pdf'?await new Promise(resolve=>output.toBlob(resolve,'image/jpeg',.94)):blob;if(!source)throw Error(t("Không tạo được ảnh xuất."));const data=new Uint8Array(await source.arrayBuffer());documentBytes+=data.length;if(documentBytes>200*1024*1024)throw Error(t("Tài liệu quá lớn. Chia nhỏ phạm vi trang hoặc giảm độ phân giải."));documents.push({name:`trang-${String(index+1).padStart(3,'0')}.png`,data,width:output.width,height:output.height});}
       progress.value = index + 1;
     }
-    if(format==='pdf'||format==='cbz')await api(`${jobPath}/document/truyen.${format}`,{method:'PUT',body:format==='pdf'?rasterPdf(documents):zipStore(documents)});
+    if(format==='pdf'||format==='cbz')await api(`${jobPath}/document/truyen.${format}`,{method:'PUT',body:format==='pdf'?rasterPdf(documents, print):zipStore(documents)});
     const result = await api(jobPath, { method: 'POST' });
     jobPath = null;
     completed = true;
     const documentSuffix = format === 'png' ? '' : t(" và tệp {0}", format.toUpperCase());
-    const message = videoExport ? t("Đã xuất {0} tệp MP4.", result.count)
+    const message = joined ? t("Đã ghép {0} trang thành một MP4.", result.count)
+      : videoExport ? t("Đã xuất {0} tệp MP4.", result.count)
       : result.count === 1 ? t("Đã xuất 1 trang PNG{0}.", documentSuffix) : t("Đã xuất {0} trang PNG{1}.", result.count, documentSuffix);
     $('export-info').textContent = '';
     setExportDestination("Đã xuất vào", result.folder);
@@ -3873,10 +4337,12 @@ async function exportPages() {
     if (jobPath) await api(jobPath, { method: 'DELETE' }).catch(() => {});
     $('export-info').textContent = error.message;
   } finally {
+    if (audio) void audio.close().catch(() => {});
     progress.hidden = true;
     $('export-submit-label').textContent = t(completed ? "Xuất lại" : "Xuất ngay");
     controls.forEach(control => { control.disabled = false; });
     exporting = false;
+    updatePrintOptions();
     trimImageCache();
   }
 }
@@ -3912,7 +4378,7 @@ function normalizeText(value) {
 }
 
 function prepareForLiveReload() {
-  const busy = () => importing || exporting || switching || Boolean(pointer) || pro?.busy() ||
+  const busy = () => importing || exporting || switching || Boolean(pointer) || Boolean(pageDrag) || Boolean(pendingFit) || pro?.busy() ||
     Boolean(document.querySelector('dialog[open]')) ||
     Boolean(document.activeElement?.matches('input[data-edited], textarea[data-edited], [contenteditable="true"]'));
 
@@ -4197,89 +4663,82 @@ inspector.addEventListener('toggle', event => {
   }
 }, true);
 
-$('panel-video-file').addEventListener('change', ({ target }) => {
-  const request = videoRequest;
-  const file = target.files[0];
-  target.value = '';
-  videoRequest = null;
-  void importPanelVideo(file, request);
-});
+for (const [id, background] of [['panel-video-file', false], ['background-file', true]]) {
+  $(id).addEventListener('change', ({ target }) => {
+    const request = background ? backgroundRequest : videoRequest;
+    const file = target.files[0];
+    target.value = '';
+    if (background) backgroundRequest = null;
+    else videoRequest = null;
+    void importPanelMedia(file, request, background);
+  });
+}
 
-async function importPanelVideo(file, request, background = false) {
-  if (!file || !request || !project || importing || switching || exporting) return;
-  const extension = /\.(mp4|webm)$/i.exec(file.name)?.[1].toLowerCase();
-  if (!extension || file.size > videoLimit) {
-    toast(t("Chọn video MP4 hoặc WebM, tối đa 100 MB."));
+async function importPanelMedia(file, request, background) {
+  if (!file || !request || request.projectId !== project?.id || switching || exporting) return;
+  if (importing) {
+    toast(t("Đợi tệp đang nhập xong rồi thử lại."));
     return;
   }
-  const url = URL.createObjectURL(file);
+  const videoExtension = /\.(mp4|webm)$/i.exec(file.name)?.[1].toLowerCase();
+  const entry = !videoExtension && background ? fileEntry(file) : null;
+  if (videoExtension ? file.size > videoLimit : !entry || file.size > 24 * 1024 * 1024) {
+    toast(t(!videoExtension && background
+      ? "Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG hợp lệ, tối đa 24 MB."
+      : "Chọn video MP4 hoặc WebM, tối đa 100 MB."));
+    return;
+  }
+
+  const endpoint = projectApi();
+  const id = uid();
   importing = true;
   try {
-    const video = await loadVideo(url, file.name).ready;
-    const dimensions = mediaDimensions(video);
-    releaseMedia(video);
-    if (project.id !== request.projectId) return;
-    const id = uid();
-    const state = file.name.slice(0, -(extension.length + 1)).normalize('NFC');
-    const key = `${assetSlug(state) || 'video'}-${importTimestamp()}--${id}.${extension}`;
-    await api(`${projectApi()}/assets/${key}`, { method: 'PUT', body: file });
-    const targetPage = project.pages.find(entry => entry.id === request.pageId);
-    const panel = targetPage && geometry(targetPage).panels[request.panel];
-    if (panel && targetPage.id === activePage) setTool('select');
+    let dimensions;
+    let asset;
+    if (videoExtension) {
+      const url = URL.createObjectURL(file);
+      try {
+        const video = await loadVideo(url, file.name).ready;
+        dimensions = mediaDimensions(video);
+        releaseMedia(video);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+      const state = file.name.slice(0, -(videoExtension.length + 1)).normalize('NFC');
+      const key = `${assetSlug(state) || 'video'}-${importTimestamp()}--${id}.${videoExtension}`;
+      asset = { id, key, state, character: t("Video của comic"), kind: 'video' };
+    } else {
+      dimensions = await readLocalImage(file);
+      if (!dimensions) throw Error(t("Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG hợp lệ, tối đa 24 MB."));
+      const state = imageTitle(friendlyName(entry.filename))
+        || t("Ảnh nền {0}", project.assets.filter(asset => libraryAssetKind(asset) === 'background').length + 1);
+      asset = { id, key: `${id}.${entry.extension}`, state, character: t("Ảnh nền"), kind: 'background' };
+    }
+    await api(`${endpoint}/assets/${asset.key}`, { method: 'PUT', body: file });
+    if (request.projectId !== project?.id) return;
+    const target = project.pages.find(entry => entry.id === request.pageId);
+    const panel = target && geometry(target).panels[request.panel];
+    if (panel && target.id === activePage) setTool('select');
     change(() => {
-      project.assets.push({ id, key, character: t("Video của comic"), state, kind: 'video' });
+      project.assets.push(asset);
       if (!panel) return;
-      const item = imagePlacement(id, dimensions, panel, request.panel, undefined, background);
-      if (background) targetPage.items = targetPage.items.filter(other => !other.background || other.panel !== request.panel);
-      if (targetPage.id === activePage) place(item);
-      else targetPage.items.push(item);
+      const item = imagePlacement(id, dimensions, panel, request.panel, request.point, background);
+      if (background) target.items = target.items.filter(other => !other.background || other.panel !== request.panel);
+      if (target.id === activePage) place(item);
+      else target.items.push(item);
     });
     renderAssets();
     await flushSave();
-    if (panel && targetPage.id === activePage) setPanel('properties', true);
-    toast(t(!panel ? "Đã lưu video vào thư viện comic." : background ? "Đã đặt video làm nền khung." : "Đã đặt video vào khung."));
+    if (panel && target.id === activePage) setPanel('properties', true);
+    toast(t(videoExtension
+      ? !panel ? "Đã lưu video vào thư viện comic." : background ? "Đã đặt video làm nền khung." : "Đã đặt video vào khung."
+      : panel ? "Đã đặt ảnh nền." : "Đã lưu ảnh nền vào thư viện comic."));
   } catch (error) {
     toast(error.message);
   } finally {
     importing = false;
-    URL.revokeObjectURL(url);
   }
 }
-
-$('background-file').addEventListener('change', async event => {
-  const file = event.target.files[0];
-  const request = backgroundRequest;
-  event.target.value = '';
-  backgroundRequest = null;
-  if (!file || !request) return;
-  if (/\.(mp4|webm)$/i.test(file.name)) {
-    await importPanelVideo(file, request, true);
-    return;
-  }
-  const entry = fileEntry(file);
-  if (!entry || file.size > 24 * 1024 * 1024 || !(await checkImage(file))) {
-    toast(t("Chọn ảnh PNG, JPG, WebP, GIF hoặc SVG hợp lệ, tối đa 24 MB."));
-    return;
-  }
-  if (request.projectId !== project?.id || request.pageId !== activePage) {
-    toast(t("Trang đã đổi. Chọn khung rồi tải lại ảnh nền."));
-    return;
-  }
-  try {
-    const id = uid();
-    const key = `${id}.${entry.extension}`;
-    await api(`${projectApi()}/assets/${key}`, { method: 'PUT', body: file });
-    if (request.projectId !== project?.id) return;
-    project.assets.push({ id, key, character:t("Ảnh nền"), state:imageTitle(friendlyName(entry.filename)) || t("Ảnh nền {0}", project.assets.filter(asset => libraryAssetKind(asset) === "background").length + 1), kind: "background" });
-    scheduleSave();
-    renderAssets();
-    if (request.pageId === activePage) {
-      await addAsset(id, request.panel, undefined, true);
-      setPanel('properties', true);
-      toast(t("Đã đặt ảnh nền. Kéo Độ mờ để chỉnh, mở khóa để dời ảnh."));
-    }
-  } catch (error) { toast(error.message); }
-});
 
 $('cancel-background').addEventListener('click', () => {
   backgroundTarget = null;
@@ -4292,12 +4751,9 @@ pro=installStudio({
  select:id=>{selection=id;if(selected())selectedPanel=selected().panel;},
  selectFrame: (x, y) => {
    const index = panelAt(x, y);
-   // A click beside the selected object in its own frame clears it.
-   // An empty click in a different frame still selects that frame for editing.
-   const clickedOutsideObject = selection !== null && selectedPanel === index;
    selection = null;
    currentDivider = null;
-   selectedPanel = index < 0 || clickedOutsideObject ? null : index;
+   selectedPanel = index < 0 ? null : index;
  },
  render,draw:scheduleDraw,change,capture:captureGesture,record,
  previewPageDrop,finishPageDrop,scrollDuringPageDrag,
